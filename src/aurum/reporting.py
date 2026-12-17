@@ -441,3 +441,67 @@ def render_benchmark(folder, runs: list[BenchmarkRun], env: dict[str, str]) -> s
             "Valid for this machine and data set only."
         )
     return "\n".join(out)
+
+
+def render_answer(answer) -> str:
+    out = [
+        f"Ask Aurum ({answer.mode} mode) [{SYNTHETIC_DATA_NOTICE}]",
+        "",
+        clean_block(answer.text),
+    ]
+    if answer.figures:
+        out += ["", "Verified figures (computed by AURUM, not by the model):"]
+        out += [f"  {clean(f.label)}: {f.display()}  [{clean(f.source)}]" for f in answer.figures]
+    if answer.sources:
+        out += ["", "Sources:"] + [f"  {clean(s)}" for s in dict.fromkeys(answer.sources)]
+    if answer.tool_calls:
+        out += ["", "Tools used: " + ", ".join(clean(c["tool"]) for c in answer.tool_calls)]
+    out += [f"Warning: {clean(w)}" for w in answer.warnings]
+    return "\n".join(out)
+
+
+def clean_block(text: str) -> str:
+    """Like clean(), but keeps line breaks of a multi-line answer."""
+    return "\n".join(clean(line) for line in (text or "").splitlines())
+
+
+def render_evaluation(result: dict) -> str:
+    out = [
+        f"Assistant evaluation - mode: {result['mode']}",
+        f"Passed {result['passed']}/{result['questions']} | figures exact "
+        f"{result['figures_exact']} | sources cited {result['sources_cited']} | behaviour "
+        f"{result['behaviour_ok']} | unverified numbers in text "
+        f"{result['unverified_numbers_in_text']} | offline fallbacks "
+        f"{result['offline_fallbacks']}",
+    ]
+    rows = [
+        [
+            d["id"],
+            d["language"],
+            "yes" if d["passed"] else "NO",
+            *(
+                "ok" if d[k] else "FAIL"
+                for k in ("behaviour_ok", "tool_ok", "figures_ok", "sources_ok", "text_ok")
+            ),
+            str(d["unverified_numbers"]),
+            "yes" if d["fallback_used"] else "-",
+        ]
+        for d in result["details"]
+    ]
+    out += _table(
+        [
+            "Q",
+            "Lang",
+            "Passed",
+            "Behaviour",
+            "Tool",
+            "Figures",
+            "Sources",
+            "Text",
+            "Unverified #",
+            "Fallback",
+        ],
+        rows,
+        right={8},
+    )
+    return "\n".join(out)

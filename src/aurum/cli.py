@@ -133,6 +133,14 @@ def build_parser() -> argparse.ArgumentParser:
     dash = sub.add_parser("dashboard", help="start the Streamlit dashboard (local only)")
     dash.add_argument("--port", type=int, default=8501)
 
+    ask = sub.add_parser("ask", help="ask a question (local model if available, else offline)")
+    ask.add_argument("question")
+    ask.add_argument("--offline", action="store_true", help="never use the local model")
+
+    ev = sub.add_parser("assistant-eval", help="score the assistant on the 10 reference questions")
+    ev.add_argument("--mode", choices=("offline", "llm"), default="offline")
+    ev.add_argument("--out", type=Path, help="write the detailed JSON report here")
+
     rev = sub.add_parser("review", help="accept or reject a pending row, with a reason")
     rev.add_argument("row_id", type=int)
     choice = rev.add_mutually_exclusive_group(required=True)
@@ -180,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_api(args)
     if args.command == "dashboard":
         return cmd_dashboard(args)
+    if args.command == "assistant-eval":
+        return cmd_assistant_eval(args)
     engine = create_db_engine(args.db)
     try:
         return COMMANDS[args.command](args, engine, load_settings().operator)
@@ -368,6 +378,43 @@ def cmd_dashboard(args) -> int:
     return subprocess.call(command)  # noqa: S603 - fixed command, no shell
 
 
+def cmd_ask(args, engine, _operator) -> int:
+    from aurum.assistant.agent import Assistant
+    from aurum.assistant.context import SessionContext
+    from aurum.assistant.llm import OllamaClient
+
+    assistant = Assistant(engine, OllamaClient(), use_llm=not args.offline)
+    answer = assistant.ask(args.question, SessionContext("cli"))
+    print(reporting.render_answer(answer))
+    return 0
+
+
+def cmd_assistant_eval(args) -> int:
+    import json
+    import tempfile
+
+    from aurum.assistant.agent import Assistant
+    from aurum.assistant.evaluation import build_evaluation_database, run_evaluation, summary
+    from aurum.assistant.llm import OllamaClient
+
+    client = OllamaClient()
+    if args.mode == "llm" and not client.available():
+        return error(f"{client.name} is not available (is Ollama running, model pulled?)")
+    with tempfile.TemporaryDirectory(prefix="aurum-eval-") as tmp:
+        engine = build_evaluation_database(Path(tmp))
+        try:
+            assistant = Assistant(engine, client, use_llm=args.mode == "llm")
+            result = summary(run_evaluation(assistant))
+        finally:
+            engine.dispose()
+    result["mode"] = args.mode if args.mode == "offline" else f"llm ({client.name}, real run)"
+    print(reporting.render_evaluation(result))
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(result, indent=1, default=str), encoding="utf-8")
+    return 0 if result["passed"] == result["questions"] else 1
+
+
 def cmd_benchmark(args) -> int:
     if not args.folder.is_dir():
         return error(f"not a folder: {args.folder}")
@@ -377,6 +424,7 @@ def cmd_benchmark(args) -> int:
 
 
 COMMANDS = {
+    "ask": cmd_ask,
     "export": cmd_export,
     "import": cmd_import,
     "report": cmd_report,

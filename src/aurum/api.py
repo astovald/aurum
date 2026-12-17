@@ -52,10 +52,10 @@ def create_app(db_path: Path) -> FastAPI:
         donor: Text = None,
         country: Text = None,
         sector: Text = None,
-        project_id: Text = None,
+        project: Text = None,
     ) -> Scope:
         try:
-            return Scope(period_start, period_end, programme, donor, country, sector, project_id)
+            return Scope(period_start, period_end, programme, donor, country, sector, project)
         except ScopeError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
