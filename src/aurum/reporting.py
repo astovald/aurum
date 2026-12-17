@@ -16,6 +16,7 @@ from aurum.finance import BudgetLineUsage, BudgetStatus, PortfolioTotals, Projec
 from aurum.importer import BatchResult
 from aurum.money import format_amount, format_money, format_percent
 from aurum.provenance import FileReconciliation, RowTrace, TotalsCheck
+from aurum.scope import ALL, Scope
 
 # Cc: control characters (terminal escape sequences), Cf: invisible format characters
 # (e.g. bidirectional overrides that reorder text), Zl/Zp: line and paragraph separators.
@@ -46,13 +47,15 @@ def render_portfolio(
     totals: list[PortfolioTotals],
     excluded: dict[str, int],
     db_label: str,
+    scope: Scope = ALL,
 ) -> str:
     out = [
         "AURUM - Portfolio report",
         f"[{SYNTHETIC_DATA_NOTICE}]",
         f"Database: {db_label}",
-        "Scope: all imported projects, all dates. Budget = approved budget for the whole",
-        "project duration. Retained = sum of accepted expense rows (active file version).",
+        f"Scope: {clean(scope.describe())}.",
+        scope.budget_note,
+        "Retained = sum of accepted expense rows (active file version, after review).",
         "",
     ]
     if not projects:

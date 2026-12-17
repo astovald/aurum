@@ -2,7 +2,9 @@
 finance.py and provenance.py, never from here."""
 
 import argparse
+import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 
 from aurum import SYNTHETIC_DATA_NOTICE, __version__, reporting
@@ -11,6 +13,7 @@ from aurum.compare import compare_with_active
 from aurum.config import load_settings
 from aurum.db import create_db_engine
 from aurum.exceptions import list_documents_charged_twice, list_overruns, list_row_exceptions
+from aurum.exports import export_all
 from aurum.finance import (
     count_excluded_rows,
     load_budget_line_usage,
@@ -30,6 +33,38 @@ from aurum.provenance import (
     trace_row,
 )
 from aurum.review import ReviewDecision, ReviewError, review_row
+from aurum.scope import Scope, ScopeError
+
+LOCAL_HOST = "127.0.0.1"
+DASHBOARD_APP = Path(__file__).parent / "dashboard" / "app.py"
+
+
+def add_scope_options(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("scope (same filters as the dashboard and the API)")
+    group.add_argument(
+        "--from",
+        dest="period_start",
+        type=date.fromisoformat,
+        help="expenses dated from YYYY-MM-DD (budgets stay full-duration)",
+    )
+    group.add_argument(
+        "--to", dest="period_end", type=date.fromisoformat, help="expenses dated up to YYYY-MM-DD"
+    )
+    for name in ("programme", "donor", "country", "sector"):
+        group.add_argument(f"--{name}")
+
+
+def scope_from(args) -> Scope:
+    return Scope(
+        args.period_start,
+        args.period_end,
+        args.programme,
+        args.donor,
+        args.country,
+        args.sector,
+        getattr(args, "project", None),
+    )
+
 
 PROFILES = {
     # name: (default folder, default count, default seed)
@@ -75,7 +110,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     imp.add_argument("--reason", default="", help="mandatory with --replace; kept in the log")
 
-    sub.add_parser("report", help="portfolio report (budget, retained, balance, utilization)")
+    report = sub.add_parser("report", help="portfolio report (budget, retained, balance, %)")
+    add_scope_options(report)
 
     proj = sub.add_parser("project", help="one project: figures and budget lines")
     proj.add_argument("project_id")
@@ -83,6 +119,19 @@ def build_parser() -> argparse.ArgumentParser:
     exc = sub.add_parser("exceptions", help="anomalies, their effect on totals and actions")
     exc.add_argument("--project")
     exc.add_argument("--severity", choices=("blocking", "pending", "info"))
+    add_scope_options(exc)
+
+    exp = sub.add_parser("export", help="CSV exports for Power BI, with a manifest")
+    exp.add_argument("--out", type=Path, default=Path("var/exports"))
+    exp.add_argument("--project")
+    add_scope_options(exp)
+
+    api = sub.add_parser("api", help="start the read-only API (local only by default)")
+    api.add_argument("--host", default=LOCAL_HOST)
+    api.add_argument("--port", type=int, default=8000)
+
+    dash = sub.add_parser("dashboard", help="start the Streamlit dashboard (local only)")
+    dash.add_argument("--port", type=int, default=8501)
 
     rev = sub.add_parser("review", help="accept or reject a pending row, with a reason")
     rev.add_argument("row_id", type=int)
@@ -118,10 +167,19 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     args = build_parser().parse_args(argv)
+    if hasattr(args, "period_start"):
+        try:
+            scope_from(args)
+        except ScopeError as exc:
+            return error(str(exc))
     if args.command == "generate":
         return cmd_generate(args)
     if args.command == "benchmark":
         return cmd_benchmark(args)
+    if args.command == "api":
+        return cmd_api(args)
+    if args.command == "dashboard":
+        return cmd_dashboard(args)
     engine = create_db_engine(args.db)
     try:
         return COMMANDS[args.command](args, engine, load_settings().operator)
@@ -176,13 +234,12 @@ def cmd_import(args, engine, operator: str) -> int:
 
 
 def cmd_report(args, engine, _operator) -> int:
+    scope = scope_from(args)
     with engine.connect() as conn:
-        projects = load_project_financials(conn)
-        print(
-            reporting.render_portfolio(
-                projects, summarize_portfolio(projects), count_excluded_rows(conn), str(args.db)
-            )
-        )
+        projects = load_project_financials(conn, scope)
+        excluded = count_excluded_rows(conn, scope)
+    totals = summarize_portfolio(projects)
+    print(reporting.render_portfolio(projects, totals, excluded, str(args.db), scope))
     return 0
 
 
@@ -206,14 +263,12 @@ def cmd_project(args, engine, _operator) -> int:
 
 
 def cmd_exceptions(args, engine, _operator) -> int:
+    scope = scope_from(args)
     with engine.connect() as conn:
-        print(
-            reporting.render_exceptions(
-                list_row_exceptions(conn, args.project, args.severity),
-                list_overruns(conn),
-                list_documents_charged_twice(conn),
-            )
-        )
+        rows = list_row_exceptions(conn, scope.project_id, args.severity, scope)
+        overruns = list_overruns(conn, scope)
+        shared = list_documents_charged_twice(conn, scope)
+    print(reporting.render_exceptions(rows, overruns, shared))
     return 0
 
 
@@ -268,6 +323,51 @@ def cmd_history(args, engine, _operator) -> int:
     return 0
 
 
+def cmd_export(args, engine, _operator) -> int:
+    scope = scope_from(args)
+    with engine.connect() as conn:
+        manifest = export_all(conn, args.out, scope)
+    print(f"CSV files and {manifest.name} written to {args.out} ({scope.describe()})")
+    print("Power BI recipe: docs/POWERBI.md")
+    return 0
+
+
+def cmd_api(args) -> int:
+    import uvicorn
+
+    from aurum.api import create_app
+
+    if args.host != LOCAL_HOST:
+        print(
+            f"warning: listening on {args.host} exposes the API beyond this computer.",
+            file=sys.stderr,
+        )
+    uvicorn.run(create_app(args.db), host=args.host, port=args.port)
+    return 0
+
+
+def cmd_dashboard(args) -> int:
+    command = [
+        sys.executable,
+        "-m",
+        "streamlit",
+        "run",
+        str(DASHBOARD_APP),
+        "--server.address",
+        LOCAL_HOST,
+        "--server.port",
+        str(args.port),
+        "--server.headless",
+        "true",
+        "--browser.gatherUsageStats",
+        "false",
+        "--",
+        "--db",
+        str(args.db),
+    ]
+    return subprocess.call(command)  # noqa: S603 - fixed command, no shell
+
+
 def cmd_benchmark(args) -> int:
     if not args.folder.is_dir():
         return error(f"not a folder: {args.folder}")
@@ -277,6 +377,7 @@ def cmd_benchmark(args) -> int:
 
 
 COMMANDS = {
+    "export": cmd_export,
     "import": cmd_import,
     "report": cmd_report,
     "project": cmd_project,

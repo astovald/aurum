@@ -21,6 +21,7 @@ from sqlalchemy import Connection, case, func, select
 from aurum import db
 from aurum.money import utilization_percent
 from aurum.rules import Decision, comparison_key
+from aurum.scope import ALL, Scope
 
 
 class BudgetStatus(StrEnum):
@@ -100,8 +101,8 @@ def summarize_portfolio(projects: list[ProjectFinancials]) -> list[PortfolioTota
 def effective_rows():
     """Every expense row with its effective decision (subquery).
 
-    Columns: id, file_id, amount_cents, category, import_decision, decision (effective),
-    reviewed (1 when a human review decided).
+    Columns: id, file_id, amount_cents, category, expense_date, import_decision,
+    decision (effective), reviewed (1 when a human review decided).
     """
     review = db.row_review.c
     latest = (
@@ -121,6 +122,7 @@ def effective_rows():
             r.file_id,
             r.amount_cents,
             r.category,
+            r.expense_date,
             r.decision.label("import_decision"),
             func.coalesce(reviewed.c.decision, r.decision).label("decision"),
             case((reviewed.c.decision.is_not(None), 1), else_=0).label("reviewed"),
@@ -130,14 +132,41 @@ def effective_rows():
     )
 
 
-def load_project_financials(conn: Connection) -> list[ProjectFinancials]:
+def period_conditions(rows, scope: Scope) -> list:
+    """SQL conditions keeping the expense rows dated inside the scope's period."""
+    conditions = []
+    if scope.period_start is not None:
+        conditions.append(rows.c.expense_date >= scope.period_start)
+    if scope.period_end is not None:
+        conditions.append(rows.c.expense_date <= scope.period_end)
+    return conditions
+
+
+def project_conditions(scope: Scope) -> list:
+    """SQL conditions on the active project version (programme, donor, country...)."""
+    v = db.project_version.c
+    pairs = [
+        (v.programme, scope.programme),
+        (v.donor, scope.donor),
+        (v.country, scope.country),
+        (v.sector, scope.sector),
+        (v.project_id, scope.project_id),
+    ]
+    return [column == value.strip() for column, value in pairs if value is not None]
+
+
+def load_project_financials(conn: Connection, scope: Scope = ALL) -> list[ProjectFinancials]:
     """One row per project (table `project`), joined to the metadata of its active
     version (exactly one `project_version` row). Expenses are aggregated per file
-    *before* the join, so a budget can never be counted twice."""
+    *before* the join, so a budget can never be counted twice.
+
+    With a period, only expenses dated in the period are retained; the budget stays the
+    approved budget for the whole project duration (see scope.Scope.budget_note).
+    """
     rows = effective_rows()
     retained = (
         select(rows.c.file_id, func.sum(rows.c.amount_cents).label("retained_cents"))
-        .where(rows.c.decision == Decision.ACCEPTED.value)
+        .where(rows.c.decision == Decision.ACCEPTED.value, *period_conditions(rows, scope))
         .group_by(rows.c.file_id)
         .subquery()
     )
@@ -158,6 +187,7 @@ def load_project_financials(conn: Connection) -> list[ProjectFinancials]:
         .select_from(db.project)
         .join(db.project_version, v.file_id == db.project.c.active_file_id)
         .outerjoin(retained, retained.c.file_id == db.project.c.active_file_id)
+        .where(*project_conditions(scope))
         .order_by(v.project_id)
     )
     return [
@@ -177,13 +207,21 @@ def load_project_financials(conn: Connection) -> list[ProjectFinancials]:
     ]
 
 
-def count_excluded_rows(conn: Connection) -> dict[str, int]:
-    """Rows of active files that are NOT in the totals, by effective decision."""
+def count_excluded_rows(conn: Connection, scope: Scope = ALL) -> dict[str, int]:
+    """Rows of active files in the scope that are NOT in the totals, by effective decision.
+
+    With a period, rows without a readable date cannot be placed in it and are left out.
+    """
     rows = effective_rows()
     query = (
         select(rows.c.decision, func.count())
         .join(db.project, db.project.c.active_file_id == rows.c.file_id)
-        .where(rows.c.decision != Decision.ACCEPTED.value)
+        .join(db.project_version, db.project_version.c.file_id == rows.c.file_id)
+        .where(
+            rows.c.decision != Decision.ACCEPTED.value,
+            *period_conditions(rows, scope),
+            *project_conditions(scope),
+        )
         .group_by(rows.c.decision)
     )
     return {decision: count for decision, count in conn.execute(query)}
@@ -206,7 +244,9 @@ class BudgetLineUsage:
         return utilization_percent(self.retained_cents, self.budget_cents)
 
 
-def load_budget_line_usage(conn: Connection, project_id: str) -> list[BudgetLineUsage]:
+def load_budget_line_usage(
+    conn: Connection, project_id: str, scope: Scope = ALL
+) -> list[BudgetLineUsage]:
     """Budget lines of the active version with the accepted expenses charged to each.
 
     Expenses are matched to a line by comparison key (case and spacing ignored), the same
@@ -221,7 +261,9 @@ def load_budget_line_usage(conn: Connection, project_id: str) -> list[BudgetLine
     spent: dict[str, int] = defaultdict(int)
     for category, amount in conn.execute(
         select(rows.c.category, rows.c.amount_cents).where(
-            rows.c.file_id == active, rows.c.decision == Decision.ACCEPTED.value
+            rows.c.file_id == active,
+            rows.c.decision == Decision.ACCEPTED.value,
+            *period_conditions(rows, scope),
         )
     ):
         spent[comparison_key(category or "")] += amount

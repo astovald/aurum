@@ -11,11 +11,18 @@ An exception is a point to check, never evidence of fraud.
 from collections import defaultdict
 from dataclasses import dataclass
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, and_, or_, select
 
 from aurum import db
-from aurum.finance import ProjectFinancials, effective_rows, load_project_financials
+from aurum.finance import (
+    ProjectFinancials,
+    effective_rows,
+    load_project_financials,
+    period_conditions,
+    project_conditions,
+)
 from aurum.rules import RULE_GUIDANCE, Decision, comparison_key
+from aurum.scope import ALL, Scope
 
 
 @dataclass(frozen=True)
@@ -42,8 +49,14 @@ class RowException:
 
 
 def list_row_exceptions(
-    conn: Connection, project_id: str | None = None, severity: str | None = None
+    conn: Connection,
+    project_id: str | None = None,
+    severity: str | None = None,
+    scope: Scope = ALL,
 ) -> list[RowException]:
+    """Issues of the active versions in the scope. With a period, rows dated in the
+    period are shown, and so are rows without a readable date (they cannot be placed in
+    any period, and they need attention)."""
     rows = effective_rows()
     r, f, i = db.expense_row.c, db.source_file.c, db.row_issue.c
     query = (
@@ -67,8 +80,14 @@ def list_row_exceptions(
         .join(rows, rows.c.id == r.id)
         .join(db.source_file, f.id == r.file_id)
         .join(db.project, db.project.c.active_file_id == f.id)  # active versions only
+        .join(db.project_version, db.project_version.c.file_id == f.id)
+        .where(*project_conditions(scope))
         .order_by(f.project_id, r.row_number, i.id)
     )
+    if scope.has_period:
+        query = query.where(
+            or_(and_(*period_conditions(rows, scope)), rows.c.expense_date.is_(None))
+        )
     if project_id:
         query = query.where(f.project_id == project_id.strip().upper())
     if severity:
@@ -100,8 +119,8 @@ def _row_exception(row) -> RowException:
     )
 
 
-def list_overruns(conn: Connection) -> list[ProjectFinancials]:
-    return [p for p in load_project_financials(conn) if p.overrun_cents > 0]
+def list_overruns(conn: Connection, scope: Scope = ALL) -> list[ProjectFinancials]:
+    return [p for p in load_project_financials(conn, scope) if p.overrun_cents > 0]
 
 
 @dataclass(frozen=True)
@@ -115,7 +134,7 @@ class SharedDocument:
     occurrences: list[tuple[str, int, int]]  # (project_id, row_id, excel row number)
 
 
-def list_documents_charged_twice(conn: Connection) -> list[SharedDocument]:
+def list_documents_charged_twice(conn: Connection, scope: Scope = ALL) -> list[SharedDocument]:
     rows = effective_rows()
     r, f = db.expense_row.c, db.source_file.c
     query = (
@@ -125,7 +144,13 @@ def list_documents_charged_twice(conn: Connection) -> list[SharedDocument]:
         .join(rows, rows.c.id == r.id)
         .join(db.source_file, f.id == r.file_id)
         .join(db.project, db.project.c.active_file_id == f.id)
-        .where(rows.c.decision == Decision.ACCEPTED.value, r.document_ref.is_not(None))
+        .join(db.project_version, db.project_version.c.file_id == f.id)
+        .where(
+            rows.c.decision == Decision.ACCEPTED.value,
+            r.document_ref.is_not(None),
+            *project_conditions(scope),
+            *period_conditions(rows, scope),
+        )
     )
     groups: dict[tuple, list] = defaultdict(list)
     first_seen: dict[tuple, tuple[str, str]] = {}
