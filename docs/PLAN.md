@@ -18,7 +18,7 @@ stated otherwise; nothing is claimed without a test or a command output behind i
 ### Tests
 
 - The full pytest suite passes on Windows 10 (Python 3.13.18) and on Ubuntu under WSL
-  (Python 3.12.3): FINAL_TEST_COUNTS.
+  (Python 3.12.3): 306 tests on both, at commit 905712e.
 - Ruff lint and format are clean.
 - Generated workbooks are byte-identical on Windows and Ubuntu (golden SHA-256 tests
   for the 3 reference files and for the 30-file portfolio).
