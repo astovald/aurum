@@ -1,0 +1,9 @@
+# Streamlit settings for the AURUM dashboard (read when launched from the repository root).
+[server]
+address = "127.0.0.1"      # never listen on the network by default
+headless = true
+maxUploadSize = 20         # MB, same limit as the importer (excel_reader.MAX_FILE_BYTES)
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false

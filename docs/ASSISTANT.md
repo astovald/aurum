@@ -25,24 +25,35 @@ All dashboards and reports keep working without Ollama. Only the assistant uses 
    by `finance.py` through `service.py`, returned by tools as *verified figures*, and
    displayed apart from the generated text ("Verified figures (computed by AURUM, not by
    the model)").
-2. **Generated text is checked.** Every amount or percentage in the model's text is
-   compared with the verified figures; a number that matches none is reported as a
-   warning next to the answer.
-3. **No answer without data.** If the model answers without calling any tool, AURUM asks
-   it once to use a tool; if it still does not, the deterministic offline answer is shown
-   instead, with a warning.
-4. **Read-only.** There is no write tool. Write requests (delete, modify, approve,
-   validate... in English and French) are refused before the model is called. The model
-   receives no SQL access, no shell, no file access: only the tools below.
+2. **Generated text is checked.** Numbers in the model's text are compared with the
+   verified figures of the same unit and sign: a number followed by `%` must match a
+   percentage; a number with a currency before or after it (`EUR 9,000`, `9,000 EUR`,
+   `1.5 million EUR`) must match an amount with the same sign; other decimal numbers must
+   match some figure. A mismatch is shown as a warning next to the answer. Plain small
+   integers without unit (years, counts, row numbers) are not checked.
+3. **No answer without data.** If the model answers without any *successful* tool call,
+   AURUM asks it once to use a tool; if it still does not, the deterministic offline
+   answer is shown instead, with a warning.
+4. **Read-only.** There is no write tool, no SQL access, no shell, no file access: only
+   the tools below. That is the guarantee. In addition, a courtesy check refuses
+   instructions that start with a write verb ("Delete...", "Peux-tu supprimer...",
+   "Please approve...") before the model is called; read questions that merely contain
+   such a word ("Which rows were marked as duplicates?") are answered.
 5. **Validated, bounded tool calls.** Each tool's parameters are a Pydantic model
    (`extra="forbid"`, patterns, maximum lengths). Unknown tools and invalid parameters
-   are refused before any query; queries are parameterised SQLAlchemy statements;
-   results are capped at 20 items with a `truncated` flag.
+   are refused before any query; queries are parameterised SQLAlchemy statements; lists
+   are capped at 20 items with a `truncated` flag; at most 5 tool calls per turn and 5
+   turns per question.
 6. **Workbook text is data.** Names, suppliers and labels copied from Excel are
-   truncated, stripped of control characters and returned inside `data`; the system
-   prompt states that such text is never an instruction. Free comment columns are never
-   sent to the model.
-7. **Local only.** `AURUM_OLLAMA_URL` must point to localhost; anything else is refused.
+   truncated, stripped of control characters and returned inside tool results; the
+   session context (filters, selected project) is passed as user-side data, never in a
+   system message; the system prompt states that such text is never an instruction. Free
+   comment columns are never sent to the model.
+7. **Same scope as the screen.** The dashboard's sidebar filters are applied to every
+   tool call the question leaves open, so an answer covers the same perimeter as the
+   other pages. When the data or the filters change, the displayed answer is withdrawn.
+8. **Local only.** `AURUM_OLLAMA_URL` must point to localhost; anything else disables
+   the model (the offline mode still answers).
 
 ## Tools
 
@@ -53,7 +64,8 @@ All dashboards and reports keep working without Ollama. Only the assistant uses 
 | `list_budget_overruns` | Projects over budget, with optional filters. |
 | `list_missing_documents` | Rows without supporting document. |
 | `list_exceptions` | Rows to check or not counted, with effect on totals and Excel location. |
-| `trace_transaction` | File, sheet, Excel row, SHA-256, decision and reviews of an expense. |
+| `trace_transaction` | File, sheet, Excel row, SHA-256, decision and reviews of an expense (by reference, in one or all projects, or by row id). |
+| `list_projects` | Projects ranked by budget, retained, utilization or overrun. |
 | `find_projects` | Resolve a project named by sector, name or country (EN/FR sector words). |
 
 Approximate filter values are resolved to an existing value only when exactly one
@@ -124,6 +136,8 @@ GPU, Windows 10), temperature 0, seed 42, run on 2026-12-17:
 | 1 | first version | 7/10 | 8 | 9 | 8 | 1 | - |
 | 2 | + filter values resolved, + "no answer without tools" guard | 7/10 | 9 | 9 | 9 | 2 | 0 |
 | 3 | + clearer `list_exceptions` description, French sector words in `find_projects`, overrun tool also returns budget and retained as verified figures, scorer accepts a filter value the tool resolved unambiguously | 9/10 | 10 | 10 | 9 | 0 | 0 |
+| (review) | same code as run 3 plus milestone 3-5 work, two runs by the final reviewer at commit d601f7d | 8/10, 8/10 | 10 | 10 | 9 | 0 | 0 |
+| 4, 5 | final code: unit- and sign-aware number check, guard on failed tool calls, sidebar filters applied to tools, context out of the system role, `list_projects` tool | 8/10, 8/10 | 10 | 10 | 9 | 0 | 0 |
 
 What failed and why:
 
@@ -140,9 +154,16 @@ What failed and why:
 - Run 3, Q07 (still failing): the model found both agricultural projects and then picked
   one instead of asking which one. Its figures were correct for the project it picked,
   but the question was ambiguous. This is a limit of the model, kept visible.
+- Run 3's 9/10 was **not reproduced** afterwards: the reviewer's two runs and runs 4 and 5
+  give 8/10. The extra failure is Q05: the model now explains the difference correctly
+  (row 4 of the Expenses sheet rejected for AMOUNT_INVALID, not counted) but does not cite
+  the reference EXP-B-003, which the scoring requires. The scoring was not relaxed to
+  make it pass. Runs 4 and 5 gave identical results (temperature 0, seed 42).
+- Across all runs, every figure shown as verified was exact (figures 10/10 from run 3 on)
+  and no unverified number remained in the final answers.
 
 **Caution.** The changes between runs were guided by failures on these same ten
-questions, so run 3 is optimistic: a separate, unseen question set would be needed to
+questions, so the scores are optimistic: a separate, unseen question set would be needed to
 measure generalisation. The scores describe this model, this machine and these
 questions only.
 

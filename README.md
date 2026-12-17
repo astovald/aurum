@@ -52,7 +52,8 @@ uv run aurum report
 uv run aurum dashboard
 ```
 
-Then open http://127.0.0.1:8501. If uv warns that it cannot hardlink files (cache and
+Then open http://127.0.0.1:8501 (the dashboard and the API listen on this computer only;
+`.streamlit/config.toml` pins the address too). If uv warns that it cannot hardlink files (cache and
 project on different drives), run `$env:UV_LINK_MODE = "copy"` first. To start again
 from an empty database: `Remove-Item var/aurum.sqlite`.
 
@@ -75,7 +76,7 @@ To start again from an empty database: `rm var/aurum.sqlite`.
 |---|---|
 | `aurum generate [--profile reference\|portfolio\|scale] [--out DIR] [--count N] [--seed N] [--force]` | Synthetic workbooks: the 3-project reference case, the 30-project portfolio (with update files and a manifest of expected results), or the 300-file measurement set. |
 | `aurum import PATH... [--replace --reason TEXT]` | Import files or folders. Exit code 1 if a file was rejected or in conflict. |
-| `aurum report [filters]` | Portfolio report: budget, retained, balance, utilization, status. |
+| `aurum report [--project ID] [filters]` | Portfolio report: budget, retained, balance, utilization, status. |
 | `aurum project ID` | One project with its budget lines and their utilization. |
 | `aurum exceptions [--project ID] [--severity S] [filters]` | Rows to check, overruns, budget lines over budget, documents counted twice, with effect on totals and proposed action. |
 | `aurum review ROW --accept\|--reject --reason TEXT` | Human decision on a pending row (logged, append-only). |

@@ -12,16 +12,16 @@ An exception is a point to check, never evidence of fraud.
 from collections import defaultdict
 from dataclasses import dataclass
 
-from sqlalchemy import Connection, and_, or_, select
+from sqlalchemy import Connection, select
 
 from aurum import db
 from aurum.finance import (
     UNALLOCATED,
     ProjectFinancials,
     effective_rows,
+    listing_period_conditions,
     load_budget_line_usage,
     load_project_financials,
-    period_conditions,
     project_conditions,
 )
 from aurum.rules import RULE_GUIDANCE, comparison_key
@@ -87,10 +87,7 @@ def list_row_exceptions(
         .where(*project_conditions(scope))
         .order_by(f.project_id, r.row_number, i.id)
     )
-    if scope.has_period:
-        query = query.where(
-            or_(and_(*period_conditions(rows, scope)), rows.c.expense_date.is_(None))
-        )
+    query = query.where(*listing_period_conditions(rows, scope))
     if project_id:
         query = query.where(f.project_id == project_id.strip().upper())
     if severity:
@@ -139,6 +136,10 @@ class SharedDocument:
 
 
 def list_documents_charged_twice(conn: Connection, scope: Scope = ALL) -> list[SharedDocument]:
+    """Groups are found across ALL active versions, then kept when at least one occurrence
+    is in the scope: filtering on one project must not hide that its invoice is also
+    counted in another project. The period does not apply: a document counted twice is a
+    point to check whatever the dates."""
     rows = effective_rows()
     r, f = db.expense_row.c, db.source_file.c
     query = (
@@ -152,10 +153,21 @@ def list_documents_charged_twice(conn: Connection, scope: Scope = ALL) -> list[S
         .where(
             rows.c.counted == 1,
             r.document_ref.is_not(None),
-            *project_conditions(scope),
-            *period_conditions(rows, scope),
         )
     )
+    in_scope = {
+        p.project_id
+        for p in load_project_financials(
+            conn,
+            Scope(
+                programme=scope.programme,
+                donor=scope.donor,
+                country=scope.country,
+                sector=scope.sector,
+                project_id=scope.project_id,
+            ),
+        )
+    }
     groups: dict[tuple, list] = defaultdict(list)
     first_seen: dict[tuple, tuple[str, str]] = {}
     for row in conn.execute(query):
@@ -170,7 +182,7 @@ def list_documents_charged_twice(conn: Connection, scope: Scope = ALL) -> list[S
     return [
         SharedDocument(first_seen[key][0], first_seen[key][1], key[2], key[3], sorted(items))
         for key, items in sorted(groups.items(), key=lambda kv: kv[1])
-        if len(items) > 1
+        if len(items) > 1 and any(project in in_scope for project, _, _ in items)
     ]
 
 

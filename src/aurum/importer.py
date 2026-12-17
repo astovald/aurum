@@ -22,7 +22,14 @@ from pathlib import Path
 from sqlalchemy import Connection, Engine, insert, select, update
 
 from aurum import db
-from aurum.excel_reader import ParsedWorkbook, WorkbookError, as_date, as_text, read_workbook
+from aurum.excel_reader import (
+    ParsedWorkbook,
+    WorkbookError,
+    as_date,
+    as_text,
+    precheck_file,
+    read_workbook,
+)
 from aurum.money import AmountError, format_money, parse_amount_cents
 from aurum.rules import (
     SUPPORTED_CURRENCIES,
@@ -136,6 +143,16 @@ def _create_batch(engine: Engine, paths: list[Path], operator: str) -> int:
 def load_file(path: Path) -> LoadedFile:
     """Read, hash and parse one file. Never raises: problems become item.error."""
     item = LoadedFile(path)
+    try:
+        # Cheap checks first, without reading the content: a folder may hold large or
+        # unrelated files, which are recorded as rejected but never loaded in memory.
+        precheck_file(path.name, path.stat().st_size)
+    except WorkbookError as exc:
+        item.error = exc
+        return item
+    except OSError as exc:
+        item.error = WorkbookError("FILE_UNREADABLE", f"cannot read file: {exc}")
+        return item
     try:
         data = path.read_bytes()
     except OSError as exc:

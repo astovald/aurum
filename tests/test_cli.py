@@ -54,3 +54,24 @@ def test_import_exit_code_signals_rejected_files(tmp_path, capsys):
 def test_generate_rejects_meaningless_counts(tmp_path, capsys):
     assert main(["generate", "--profile", "scale", "--count", "0", "--out", str(tmp_path)]) == 2
     assert main(["generate", "--count", "5", "--out", str(tmp_path)]) == 2
+
+
+def test_help_works_for_every_command(capsys):
+    import pytest
+
+    from aurum.cli import build_parser
+
+    parser = build_parser()
+    commands = parser._subparsers._group_actions[0].choices  # noqa: SLF001
+    for argv in (["--help"], *([name, "--help"] for name in commands)):
+        with pytest.raises(SystemExit) as stop:
+            main(argv)
+        assert stop.value.code == 0, argv
+    assert "report" in capsys.readouterr().out
+
+
+def test_api_and_dashboard_refuse_a_missing_database(tmp_path, capsys):
+    missing = tmp_path / "typo.sqlite"
+    assert main(["--db", str(missing), "api"]) == 2
+    assert main(["--db", str(missing), "dashboard"]) == 2
+    assert not missing.exists()

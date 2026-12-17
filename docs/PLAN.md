@@ -18,7 +18,7 @@ stated otherwise; nothing is claimed without a test or a command output behind i
 ### Tests
 
 - The full pytest suite passes on Windows 10 (Python 3.13.18) and on Ubuntu under WSL
-  (Python 3.12.3); counts are recorded in the commit messages.
+  (Python 3.12.3): FINAL_TEST_COUNTS.
 - Ruff lint and format are clean.
 - Generated workbooks are byte-identical on Windows and Ubuntu (golden SHA-256 tests
   for the 3 reference files and for the 30-file portfolio).
@@ -62,8 +62,11 @@ invalid amount are stored, explained and excluded. A second import changes nothi
 ### Milestone 4 - assistant
 
 Offline mode 10/10 on the reference questions. Real `qwen3:8b` runs (Ollama 0.40.19,
-NVIDIA GeForce RTX 5070 12 GB): 7/10, 7/10, then 9/10 after fixes guided by these same
-questions (optimistic; details and failures in docs/ASSISTANT.md).
+NVIDIA GeForce RTX 5070 12 GB): 7/10, 7/10, 9/10, then 8/10 in the four later runs
+(including the final code, twice). Every verified figure was exact from run 3 on; the
+remaining failures are a missing expense reference in one correct explanation and one
+ambiguous question answered instead of clarified (details in docs/ASSISTANT.md). The
+fixes were guided by these same ten questions, so the scores are optimistic.
 
 ## Adversarial reviews
 
@@ -84,7 +87,21 @@ tests), each followed by an independent verifier asked to refute the findings.
   expenses; a misnamed Budget sheet was ignored silently; `compare` hid changes on
   duplicated references, rows without reference, budget lines and dropped reviews; exit
   codes hid rejected files and errors; a mistyped `--db` created an empty database.
-- **Milestones 3-5**: see "Final review" below.
+- **Milestones 3-5** (final review): 46 findings, 43 confirmed or plausible, 3 refuted.
+  Fixed with tests: `aurum --help` crashed; Ask Aurum kept showing figures computed on
+  old data or other filters (now withdrawn); the assistant ignored the sidebar filters it
+  displayed (now applied to every tool call); the "no answer without data" guard ignored
+  failed tool calls; the number check missed currency-first amounts, "million", wrong
+  signs and wrong units; the write guard refused ordinary read questions; the offline
+  router let a previously selected project take over portfolio questions and missed
+  countries, rejected/duplicate rows and rankings (new `list_projects` tool); session
+  context sat in a system message; the API answered any Host header (DNS rebinding) and
+  accepted unbounded identifiers; `api` and `dashboard` created an empty database on a
+  mistyped path; Streamlit's own "Download as CSV" on tables was not protected against
+  formulas; uploads kept unsafe names; a typed folder was read file by file before any
+  check; undated rows were treated differently by lists and counts under a period;
+  documents counted twice disappeared under a filter; the indicator doc drifted from the
+  code; the documented 9/10 was not reproducible (now reported as measured).
 
 ## Decisions taken (and why)
 
@@ -111,6 +128,9 @@ tests), each followed by an independent verifier asked to refute the findings.
 - Grants in EUR only; no FX; no commitments, guarantees or loans.
 - One local user; no authentication or roles; the API is read-only and local; the
   dashboard writes (imports, reviews) without login. Not for a shared server as is.
+- The API refuses foreign Host headers; Streamlit has no such check, so the dashboard
+  relies on listening on 127.0.0.1 only (DNS rebinding remains a theoretical risk for a
+  local browser session).
 - SQLite and no schema migration tool: delete the database after a schema change.
 - Reviews do not carry over to a replacement version (the comparison counts them).
 - Amount formats: text amounts with a comma (`1.234,50`) are rejected, never guessed.
@@ -127,11 +147,6 @@ tests), each followed by an independent verifier asked to refute the findings.
   cards; the file-upload path of the import page has no automated test (Streamlit's
   test harness cannot drive uploads).
 - All measurements and screenshots come from synthetic data on one machine.
-
-## Final review
-
-See the commit message of the final commit for the adversarial review of milestones
-3 to 5 and its fixes.
 
 ## Next steps (possible)
 

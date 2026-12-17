@@ -42,7 +42,7 @@ counted twice.
 |---|---|
 | Name | Retained expenses |
 | Definition | Sum of the expense rows whose effective decision is accepted, in the active version. |
-| Formula | `SUM(amount) WHERE effective decision = accepted [AND date in period]` |
+| Formula | `SUM(amount) WHERE effective decision = accepted AND currency = project currency [AND date in period]` |
 | Unit | currency of the project |
 | Implemented in | `finance.load_project_financials` |
 | Notes | Effective decision = latest human review, otherwise the import decision. |

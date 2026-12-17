@@ -115,8 +115,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     imp.add_argument("--reason", default="", help="mandatory with --replace; kept in the log")
 
-    report = sub.add_parser("report", help="portfolio report (budget, retained, balance, %)")
+    report = sub.add_parser("report", help="portfolio report (budget, retained, balance, %%)")
     add_scope_options(report)
+    report.add_argument("--project", help="one project only (same as the other views)")
 
     proj = sub.add_parser("project", help="one project: figures and budget lines")
     proj.add_argument("project_id")
@@ -189,10 +190,6 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_generate(args)
     if args.command == "benchmark":
         return cmd_benchmark(args)
-    if args.command == "api":
-        return cmd_api(args)
-    if args.command == "dashboard":
-        return cmd_dashboard(args)
     if args.command == "assistant-eval":
         return cmd_assistant_eval(args)
     if args.command != "import" and not args.db.exists():
@@ -200,6 +197,10 @@ def main(argv: list[str] | None = None) -> int:
             f"no database at {args.db}. Check --db / AURUM_DB_PATH, or run "
             "'aurum import <folder>' first."
         )
+    if args.command == "api":
+        return cmd_api(args)
+    if args.command == "dashboard":
+        return cmd_dashboard(args)
     engine = create_db_engine(args.db)
     try:
         return COMMANDS[args.command](args, engine, load_settings().operator)
@@ -378,7 +379,7 @@ def cmd_api(args) -> int:
             f"warning: listening on {args.host} exposes the API beyond this computer.",
             file=sys.stderr,
         )
-    uvicorn.run(create_app(args.db), host=args.host, port=args.port)
+    uvicorn.run(create_app(args.db, allowed_hosts=[args.host]), host=args.host, port=args.port)
     return 0
 
 
@@ -397,6 +398,8 @@ def cmd_dashboard(args) -> int:
         "true",
         "--browser.gatherUsageStats",
         "false",
+        "--server.maxUploadSize",
+        "20",
         "--",
         "--db",
         str(args.db),
@@ -409,7 +412,13 @@ def cmd_ask(args, engine, _operator) -> int:
     from aurum.assistant.context import SessionContext
     from aurum.assistant.llm import OllamaClient
 
-    assistant = Assistant(engine, OllamaClient(), use_llm=not args.offline)
+    client = None
+    if not args.offline:
+        try:
+            client = OllamaClient()
+        except ValueError as exc:  # e.g. AURUM_OLLAMA_URL not local: answer offline
+            print(f"warning: local model disabled ({exc}); offline answer.", file=sys.stderr)
+    assistant = Assistant(engine, client, use_llm=client is not None)
     answer = assistant.ask(args.question, SessionContext("cli"))
     print(reporting.render_answer(answer))
     return 0

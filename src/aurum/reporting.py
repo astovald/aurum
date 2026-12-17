@@ -64,6 +64,8 @@ def render_portfolio(
         "",
     ]
     if not projects:
+        if scope != ALL:
+            return "\n".join([*out, "No project in this scope. Change or remove the filters."])
         return "\n".join([*out, "No project imported yet. Run: aurum import <folder>"])
     rows = [
         [

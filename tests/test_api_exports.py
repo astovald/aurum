@@ -43,7 +43,7 @@ def conn(db_path):
 @pytest.fixture(scope="module")
 def client(db_path):
     app = create_app(db_path)
-    with TestClient(app) as test_client:
+    with TestClient(app, base_url="http://127.0.0.1") as test_client:
         yield test_client
     app.state.engine.dispose()
 
@@ -146,7 +146,8 @@ def test_api_project_trace_and_exports(client, conn):
     trace = client.get(f"/rows/{expense['row_id']}/trace").json()
     assert trace["excel_location"] == expense["excel_location"]
     csv_text = client.get("/exports/projects.csv").text
-    assert csv_text == export_csv(conn, "projects")
+    assert csv_text.startswith("\ufeff")  # UTF-8 BOM, like the files and the dashboard
+    assert csv_text.removeprefix("\ufeff") == export_csv(conn, "projects")
 
 
 def test_api_validates_and_bounds_its_inputs(client):
@@ -167,3 +168,20 @@ def test_api_is_read_only(client):
     for method in ("post", "put", "patch", "delete"):
         assert getattr(client, method)("/portfolio").status_code == 405
     assert client.get("/health").json()["status"] == "ok"
+
+
+def test_api_refuses_foreign_host_headers(client):
+    """DNS rebinding: a page on another domain must not read the local API."""
+    assert client.get("/health", headers={"Host": "attacker.example"}).status_code == 400
+    assert client.get("/health", headers={"Host": "localhost:8000"}).status_code == 200
+
+
+def test_api_bounds_identifiers_and_offsets(client):
+    assert client.get("/projects/" + "A" * 41).status_code == 422
+    assert client.get("/rows/99999999999999999999/trace").status_code == 422
+    assert client.get("/expenses", params={"offset": 10**12}).status_code == 422
+    page_1 = client.get("/expenses", params={"limit": 5}).json()
+    page_2 = client.get("/expenses", params={"limit": 5, "offset": 5}).json()
+    assert len(page_1) == 5 and {e["row_id"] for e in page_1}.isdisjoint(
+        {e["row_id"] for e in page_2}
+    )

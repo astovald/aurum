@@ -26,7 +26,8 @@ INDICATORS = (
     Indicator(
         "Retained expenses",
         "Sum of the expense rows whose effective decision is accepted, in the active version.",
-        "SUM(amount) WHERE effective decision = accepted [AND date in period]",
+        "SUM(amount) WHERE effective decision = accepted AND currency = project currency "
+        "[AND date in period]",
         "currency of the project",
         "finance.load_project_financials",
         "Effective decision = latest human review, otherwise the import decision.",

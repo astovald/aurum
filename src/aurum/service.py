@@ -21,9 +21,9 @@ from aurum.finance import (
     ProjectFinancials,
     count_excluded_rows,
     effective_rows,
+    listing_period_conditions,
     load_budget_line_usage,
     load_project_financials,
-    period_conditions,
     project_conditions,
     summarize_portfolio,
 )
@@ -147,7 +147,7 @@ def project_detail(conn: Connection, project_id: str, scope: Scope = ALL) -> Pro
         active_file_sha256=version.sha256,
         budget_cell=version.budget_cell,
         budget_lines=lines,
-        issue_count=len(list_row_exceptions(conn, project_id, scope=scope)),
+        issue_count=len({e.row_id for e in list_row_exceptions(conn, project_id, scope=scope)}),
     )
 
 
@@ -186,7 +186,7 @@ def expenses(
         .join(db.source_file, f.id == r.file_id)
         .join(db.project, db.project.c.active_file_id == f.id)
         .join(db.project_version, db.project_version.c.file_id == f.id)
-        .where(*project_conditions(scope), *period_conditions(rows, scope))
+        .where(*project_conditions(scope), *listing_period_conditions(rows, scope))
         .order_by(f.project_id, r.row_number)
         .offset(max(0, offset))
     )

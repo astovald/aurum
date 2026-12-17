@@ -11,6 +11,7 @@ from decimal import Decimal
 import pandas as pd
 import streamlit as st
 
+from aurum.exports import safe_cell
 from aurum.reporting import clean
 from aurum.schemas import ProjectSummary
 
@@ -53,7 +54,12 @@ def show_table(rows: list[dict], empty_text: str = "No rows.") -> None:
     if not rows:
         st.text(empty_text)
         return
-    st.dataframe(pd.DataFrame(rows), hide_index=True)
+    # Streamlit's own "Download as CSV" button on every table does not neutralise formulas,
+    # so text cells get the same protection as AURUM's exports (leading quote).
+    safe_rows = [
+        {k: safe_cell(v) if isinstance(v, str) else v for k, v in row.items()} for row in rows
+    ]
+    st.dataframe(pd.DataFrame(safe_rows), hide_index=True)
 
 
 def show_scope(description: str, budget_note: str, has_period: bool) -> None:

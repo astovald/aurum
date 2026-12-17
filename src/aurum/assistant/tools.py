@@ -23,6 +23,7 @@ from sqlalchemy import Connection
 from aurum import service
 from aurum.assistant.router import detect_sector
 from aurum.money import format_money
+from aurum.provenance import trace_expense, trace_reference
 from aurum.scope import Scope
 
 MAX_ITEMS = 20
@@ -97,6 +98,12 @@ class TraceParams(Params):
     project_id: str | None = Field(default=None, pattern=PROJECT_ID_PATTERN)
     reference: str | None = Field(default=None, max_length=60, pattern=r"^[\w .\-/]+$")
     row_id: int | None = Field(default=None, ge=1, le=10**9)
+
+
+class ListProjectsParams(ScopeParams):
+    sort_by: Literal["budget", "retained", "utilization", "overrun"] = "budget"
+    order: Literal["asc", "desc"] = "desc"
+    limit: int = Field(default=10, ge=1, le=MAX_ITEMS)
 
 
 class FindParams(Params):
@@ -202,6 +209,8 @@ def get_project_budget(conn: Connection, p: ProjectParams) -> ToolResult:
             {"line": safe_text(x.line_code), "budget": str(x.budget), "retained": str(x.retained)}
             for x in detail.budget_lines[:MAX_ITEMS]
         ],
+        "budget_lines_total": len(detail.budget_lines),
+        "budget_lines_truncated": len(detail.budget_lines) > MAX_ITEMS,
         "open_issues": detail.issue_count,
     }
     sources = [f"{detail.active_file_name} > {detail.budget_cell} (approved budget)"]
@@ -288,17 +297,20 @@ def list_exceptions(conn: Connection, p: ExceptionParams) -> ToolResult:
 
 
 def trace_transaction(conn: Connection, p: TraceParams) -> ToolResult:
-    if p.row_id is None and not (p.project_id and p.reference):
-        raise ToolError("give row_id, or project_id and reference")
+    if p.row_id is None and not p.reference:
+        raise ToolError("give row_id, or a reference (and optionally project_id)")
     if p.row_id is not None:
         traces = [service.trace(conn, p.row_id)]
     else:
-        from aurum.provenance import trace_expense
-
-        traces = [
-            service.trace(conn, t.row_id) for t in trace_expense(conn, p.project_id, p.reference)
-        ]
-    traces = [t for t in traces if t is not None][:MAX_ITEMS]
+        found = (
+            trace_expense(conn, p.project_id, p.reference)
+            if p.project_id
+            else trace_reference(conn, p.reference)
+        )
+        traces = [service.trace(conn, t.row_id) for t in found]
+    traces = [t for t in traces if t is not None]
+    truncated = len(traces) > MAX_ITEMS
+    traces = traces[:MAX_ITEMS]
     if not traces:
         return ToolResult("trace_transaction", {"found": False})
     figures = [
@@ -313,6 +325,7 @@ def trace_transaction(conn: Connection, p: TraceParams) -> ToolResult:
     ]
     data = {
         "found": True,
+        "truncated": truncated,
         "rows": [
             {
                 "row_id": t.row_id,
@@ -337,6 +350,48 @@ def trace_transaction(conn: Connection, p: TraceParams) -> ToolResult:
         figures,
         [f"{safe_text(t.excel_location)} (SHA-256 {t.sha256[:12]})" for t in traces],
     )
+
+
+def list_projects(conn: Connection, p: ListProjectsParams) -> ToolResult:
+    """Projects in scope ranked by budget, retained, utilization or overrun."""
+    scope = resolve_scope(conn, p)
+    projects = service.portfolio(conn, scope).projects
+    key = {
+        "budget": lambda x: x.budget,
+        "retained": lambda x: x.retained,
+        "overrun": lambda x: x.overrun,
+        "utilization": lambda x: (
+            x.utilization_pct if x.utilization_pct is not None else Decimal(-1)
+        ),
+    }[p.sort_by]
+    ranked = sorted(projects, key=key, reverse=p.order == "desc")[: p.limit]
+    source = f"list_projects ({scope.describe()}, by {p.sort_by} {p.order})"
+    figures = []
+    for x in ranked:
+        figures += [
+            VerifiedFigure(f"{x.project_id} approved budget", x.budget, x.currency, source),
+            VerifiedFigure(f"{x.project_id} retained expenses", x.retained, x.currency, source),
+            VerifiedFigure(f"{x.project_id} utilization", x.utilization_pct, "%", source),
+        ]
+    data = {
+        "scope": scope.describe(),
+        "count": len(projects),
+        "truncated": len(projects) > len(ranked),
+        "sorted_by": p.sort_by,
+        "order": p.order,
+        "projects": [
+            {
+                "project_id": x.project_id,
+                "name": safe_text(x.project_name),
+                "budget": str(x.budget),
+                "retained": str(x.retained),
+                "utilization_pct": None if x.utilization_pct is None else str(x.utilization_pct),
+                "status": x.status,
+            }
+            for x in ranked
+        ],
+    }
+    return ToolResult("list_projects", data, figures, ["aurum report"])
 
 
 def find_projects(conn: Connection, p: FindParams) -> ToolResult:
@@ -420,6 +475,13 @@ TOOLS = {
             "Give project_id and reference, or row_id.",
             TraceParams,
             trace_transaction,
+        ),
+        Tool(
+            "list_projects",
+            "Projects ranked by budget, retained expenses, utilization or overrun (largest "
+            "or smallest first), with optional filters. At most 20 projects.",
+            ListProjectsParams,
+            list_projects,
         ),
         Tool(
             "find_projects",

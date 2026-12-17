@@ -111,16 +111,21 @@ class ParsedWorkbook:
     ignored_sheets: list[str] = field(default_factory=list)  # sheets AURUM did not read
 
 
-def check_file(file_name: str, data: bytes) -> None:
-    """File-level checks done before any parsing."""
+def precheck_file(file_name: str, size_bytes: int) -> None:
+    """Checks on the name and size only, before the file is read."""
     if file_name.startswith("~$"):
         raise WorkbookError("EXCEL_LOCK_FILE", "temporary Excel lock file, not a workbook")
     if not file_name.lower().endswith(ACCEPTED_SUFFIX):
         raise WorkbookError(
             "UNSUPPORTED_FILE_TYPE", f"only {ACCEPTED_SUFFIX} files are imported: {file_name}"
         )
-    if len(data) > MAX_FILE_BYTES:
+    if size_bytes > MAX_FILE_BYTES:
         raise WorkbookError("FILE_TOO_LARGE", f"file larger than {MAX_FILE_BYTES} bytes")
+
+
+def check_file(file_name: str, data: bytes) -> None:
+    """File-level checks done before any parsing."""
+    precheck_file(file_name, len(data))
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             entries = archive.infolist()

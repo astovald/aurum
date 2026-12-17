@@ -8,11 +8,14 @@ only the database engine is cached (st.cache_resource, keyed by the database pat
 Text found in workbooks is untrusted: it is shown in tables or with st.text, or escaped
 before any element that renders Markdown. No HTML is ever built from data.
 
-Launch: streamlit run src/aurum/dashboard/app.py -- --db PATH
+Launch: `aurum dashboard` (127.0.0.1 only). Direct launch from the repository root reads
+.streamlit/config.toml, which also pins the address to 127.0.0.1:
+    streamlit run src/aurum/dashboard/app.py -- --db PATH
 (database path: --db argument, else AURUM_DB_PATH, else var/aurum.sqlite).
 """
 
 import dataclasses
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -346,10 +349,25 @@ def projects_page(engine: Engine, scope: Scope) -> None:
 # --- import history ------------------------------------------------------------------------
 
 
+WINDOWS_RESERVED = {
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"com{n}" for n in range(1, 10)),
+    *(f"lpt{n}" for n in range(1, 10)),
+}
+
+
 def safe_upload_name(name: str) -> str | None:
-    """Keep only the base file name of an upload (no folder, no drive, no '..')."""
+    """Keep only the base file name of an upload (no folder, no drive, no '..'), with
+    characters limited to letters, digits, space, dot, dash and underscore (no ':' that
+    would write into an NTFS alternate stream, no reserved Windows device names)."""
     base = PurePosixPath(PureWindowsPath(name).name).name.strip()
-    return None if base in ("", ".", "..") else base
+    base = re.sub(r"[^\w .-]", "_", base, flags=re.ASCII).strip(" .")
+    if not base or base.split(".")[0].lower() in WINDOWS_RESERVED:
+        return None
+    return base
 
 
 def save_uploads(uploads: list) -> Path:
@@ -609,8 +627,9 @@ def reports_page(engine: Engine, scope: Scope) -> None:
     st.title("Reports and exports")
     show_scope(scope.describe(), scope.budget_note, scope.has_period)
     st.markdown(
-        "Each export covers **exactly the filters shown in the sidebar**, with the same "
-        "figures as these pages (same service layer). CSV in UTF-8 with BOM, comma "
+        "Each export of projects, expenses, budget lines and exceptions covers **exactly the "
+        "filters shown in the sidebar**, with the same figures as these pages (same service "
+        "layer); imports and indicators are always complete. CSV in UTF-8 with BOM, comma "
         "separator, dot decimal, ISO dates; amounts also in integer cents; text starting "
         "with a formula character is prefixed with a quote."
     )
@@ -662,6 +681,12 @@ def main() -> None:
     apply_theme()
     st.info(SYNTHETIC_DATA_NOTICE)
     db_path = db_path_from_argv(sys.argv)
+    if not db_path.exists():
+        st.error(
+            f"No database at {plain(db_path)}. Check --db / AURUM_DB_PATH, or create it with "
+            "'aurum import <folder>' first. Nothing was created."
+        )
+        st.stop()
     engine = get_engine(str(db_path.resolve()))
     st.sidebar.title("AURUM")
     page = st.sidebar.radio("Page", list(PAGES), key="page")

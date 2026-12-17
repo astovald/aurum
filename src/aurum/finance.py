@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 
-from sqlalchemy import Connection, and_, case, func, select
+from sqlalchemy import Connection, and_, case, func, or_, select
 
 from aurum import db
 from aurum.money import utilization_percent
@@ -155,6 +155,17 @@ def period_conditions(rows, scope: Scope) -> list:
     return conditions
 
 
+def listing_period_conditions(rows, scope: Scope) -> list:
+    """For lists of rows (not totals): rows dated in the period, plus rows WITHOUT a
+    readable date, which cannot be placed in any period and always need attention.
+
+    Totals use period_conditions only: a counted row always has a valid date.
+    """
+    if not scope.has_period:
+        return []
+    return [or_(and_(*period_conditions(rows, scope)), rows.c.expense_date.is_(None))]
+
+
 def project_conditions(scope: Scope) -> list:
     """SQL conditions on the active project version (programme, donor, country...)."""
     v = db.project_version.c
@@ -223,7 +234,8 @@ def load_project_financials(conn: Connection, scope: Scope = ALL) -> list[Projec
 def count_excluded_rows(conn: Connection, scope: Scope = ALL) -> dict[str, int]:
     """Rows of active files in the scope that are NOT in the totals, by effective decision.
 
-    With a period, rows without a readable date cannot be placed in it and are left out.
+    With a period: rows dated in it, plus rows without a readable date (same rule as the
+    exception list and the expense list, see listing_period_conditions).
     """
     rows = effective_rows()
     query = (
@@ -232,7 +244,7 @@ def count_excluded_rows(conn: Connection, scope: Scope = ALL) -> dict[str, int]:
         .join(db.project_version, db.project_version.c.file_id == rows.c.file_id)
         .where(
             rows.c.counted == 0,
-            *period_conditions(rows, scope),
+            *listing_period_conditions(rows, scope),
             *project_conditions(scope),
         )
         .group_by(rows.c.decision)

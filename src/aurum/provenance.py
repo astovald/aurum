@@ -50,6 +50,12 @@ def trace_expense(conn: Connection, project_id: str, reference: str) -> list[Row
     )
 
 
+def trace_reference(conn: Connection, reference: str) -> list[RowTrace]:
+    """Every stored row with this reference in any project (letter case ignored)."""
+    r = db.expense_row.c
+    return _traces(conn, (func.lower(r.reference) == reference.strip().lower(),))
+
+
 def trace_row(conn: Connection, row_id: int) -> list[RowTrace]:
     """One stored row by its id, as listed by `aurum exceptions`."""
     return _traces(conn, (db.expense_row.c.id == row_id,))
