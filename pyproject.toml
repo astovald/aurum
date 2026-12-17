@@ -1,0 +1,38 @@
+[project]
+name = "aurum"
+version = "0.1.0"
+description = "AURUM - Automated Unified Reporting & Utilization Monitoring. Local demonstrator for financial monitoring of development projects (synthetic data)."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "openpyxl>=3.1.5",
+    "sqlalchemy>=2.1.10",
+]
+
+[project.scripts]
+aurum = "aurum.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "S"]
+ignore = [
+    "S101",  # assert is fine in tests
+    "S311",  # random is used for synthetic data only, never for security
+]

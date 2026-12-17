@@ -1,0 +1,27 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local runtime data (database, scratch outputs)
+var/
+
+# Generated synthetic workbooks: reproducible with `uv run aurum generate`
+data/
+
+# Local settings
+.env
+
+# Excel lock files
+~$*.xlsx
+
+# Any local database or environment variant, wherever it is
+*.sqlite
+*.sqlite3
+*.db
+.env.*
+!.env.example
