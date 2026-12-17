@@ -6,93 +6,90 @@
 AURUM is a local demonstrator for the financial monitoring of international development
 projects. It turns a folder of project workbooks (one Excel file per project) into a
 consolidated, verifiable view: budget, retained expenses, balance and utilization rate,
-with every figure traceable back to its Excel file, sheet and row.
+with every figure traceable back to its Excel file, sheet and row, and every human
+decision logged.
 
-**Current state: milestone 2** - command line; 30-workbook portfolio with known
-anomalies, human review trail, exceptions, comparison before replacement, 300-file
-measurement. See [docs/PLAN.md](docs/PLAN.md) for
-the roadmap and [docs/FINANCE.md](docs/FINANCE.md) for the financial rules.
+It runs entirely on your computer: no cloud service, no paid API, nothing exposed on the
+network. An optional local assistant (Ollama) answers questions in English or French;
+everything else works without it, and without a GPU.
 
-## What milestone 1 demonstrates
+## What a manager can do in five minutes
 
-1. Generate three reproducible synthetic workbooks (fixed seed, identical bytes on every OS).
-2. Import them into a local SQLite database, keeping batch, file, SHA-256, sheet, row,
-   original cell values and the decision taken for every row.
-3. Compute balances and utilization with exact integer-cent arithmetic.
-4. Print a portfolio report, a per-file reconciliation and the provenance of any expense.
-5. Re-import the same files: nothing changes. Import a modified file: it is refused until
-   replaced deliberately, with a reason that is logged; the previous version and its
-   budget stay in the history.
-6. Survive bad input: a corrupt, locked, oversized or malformed file is rejected with a
-   reason code, and the rest of the batch is imported.
+1. Import 30 project workbooks written in different layouts (English, French, title rows,
+   reordered columns).
+2. See the consolidated portfolio, filtered by period, programme, donor, country, sector.
+3. Spot the agricultural projects over budget and the rows that need checking.
+4. Trace a figure back to the exact Excel row, with the file's SHA-256.
+5. Check a total: per-file reconciliation and an independent recomputation.
+6. Accept or reject a pending row, with a mandatory, logged reason.
+7. Export the same figures to CSV for Power BI.
+8. Ask a question in natural language, and see the verified figures apart from the text.
+
+The step-by-step script is in [docs/DEMO.md](docs/DEMO.md).
 
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/) (it installs the right Python by itself).
-- Python 3.12 or newer. Tested on Windows 10 (Python 3.13) and Ubuntu under WSL (Python 3.12).
-- No GPU, no cloud service, no API key. Nothing listens on the network.
+- Python 3.12 or newer. Tested on Windows 10 (Python 3.13) and Ubuntu under WSL
+  (Python 3.12).
+- Optional, for the assistant's LLM mode: [Ollama](https://ollama.com) running locally
+  with the model `qwen3:8b` (`ollama pull qwen3:8b`). Without it, the assistant answers in
+  offline mode.
 
 ## Quick start - Windows PowerShell
 
 ```powershell
 uv sync
-uv run aurum generate
-uv run aurum import data/reference
+uv run aurum generate --profile portfolio
+uv run aurum import data/portfolio
 uv run aurum report
-uv run aurum reconcile
-uv run aurum trace AGR-SN-001 EXP-A-002
-uv run aurum import data/reference
-uv run aurum report
-uv run pytest -q
+uv run aurum dashboard
 ```
 
-If uv warns that it cannot hardlink files (cache and project on different drives), run
-`$env:UV_LINK_MODE = "copy"` first. To start again from an empty database:
-`Remove-Item var/aurum.sqlite`.
+Then open http://127.0.0.1:8501. If uv warns that it cannot hardlink files (cache and
+project on different drives), run `$env:UV_LINK_MODE = "copy"` first. To start again
+from an empty database: `Remove-Item var/aurum.sqlite`.
 
 ## Quick start - Ubuntu (bash)
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh   # only if uv is not installed
 uv sync
-uv run aurum generate
-uv run aurum import data/reference
+uv run aurum generate --profile portfolio
+uv run aurum import data/portfolio
 uv run aurum report
-uv run aurum reconcile
-uv run aurum trace AGR-SN-001 EXP-A-002
-uv run pytest -q
+uv run aurum dashboard
 ```
 
 To start again from an empty database: `rm var/aurum.sqlite`.
-
-## Expected result
-
-```
-Project     Sector                   Country  Cur.     Budget  Retained   Balance  Utilization  Status
-AGR-KE-002  Sustainable agriculture  Kenya    EUR    5,000.00  5,500.00   -500.00      110.00%  OVER BUDGET by 500.00 EUR
-AGR-SN-001  Sustainable agriculture  Senegal  EUR   10,000.00  7,500.00  2,500.00       75.00%  Within budget
-ENE-PE-003  Renewable energy         Peru     EUR        0.00      0.00      0.00          n/a  No budget (rate not computable)
-
-Portfolio EUR (3 projects): budget 15,000.00 EUR | retained 13,000.00 EUR | balance 2,000.00 EUR | utilization 86.67%
-  of which overruns: 500.00 EUR (already netted in the balance above)
-Rows not in totals (active files): 1 duplicate, 1 rejected. See: aurum reconcile
-```
-
-The second `aurum import` reports every file as `unchanged` and the totals stay identical.
-`aurum reconcile` ends with `Report vs files: OK for all 3 projects` and exit code 0.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `aurum generate [--out DIR] [--seed N] [--force]` | Write the synthetic reference workbooks. An existing file with other content is never overwritten without `--force`. |
-| `aurum import PATH... [--replace --reason TEXT]` | Import files or folders. `--replace` deliberately replaces the active version of changed projects; the reason is mandatory and logged. |
-| `aurum report` | Portfolio report: budget, retained, balance, utilization, status. |
-| `aurum reconcile [--batch N \| --all]` | Per-file check (rows in Excel sheet = rows stored = accepted + pending + rejected + duplicate + empty) and report-vs-file cross-check. Exit code 1 on any mismatch. |
-| `aurum trace PROJECT_ID REFERENCE` | Where an expense comes from: file, hash, sheet, row, original cells, decision, issues. |
+| `aurum generate [--profile reference\|portfolio\|scale] [--out DIR] [--count N] [--seed N] [--force]` | Synthetic workbooks: the 3-project reference case, the 30-project portfolio (with update files and a manifest of expected results), or the 300-file measurement set. |
+| `aurum import PATH... [--replace --reason TEXT]` | Import files or folders. Exit code 1 if a file was rejected or in conflict. |
+| `aurum report [filters]` | Portfolio report: budget, retained, balance, utilization, status. |
+| `aurum project ID` | One project with its budget lines and their utilization. |
+| `aurum exceptions [--project ID] [--severity S] [filters]` | Rows to check, overruns, budget lines over budget, documents counted twice, with effect on totals and proposed action. |
+| `aurum review ROW --accept\|--reject --reason TEXT` | Human decision on a pending row (logged, append-only). |
+| `aurum compare FILE` | Diff a workbook with the active version before replacing it. Imports nothing. |
+| `aurum reconcile [--batch N\|--all]` | Per-file row reconciliation and independent recomputation of the totals. |
+| `aurum trace PROJECT REFERENCE` / `aurum trace --row ID` | Where an expense comes from: file, SHA-256, sheet, row, original cells, issues, reviews. |
 | `aurum history` | Every file ever processed and its outcome. |
+| `aurum export [--out DIR] [filters]` | CSV files for Power BI plus `export_manifest.json`. |
+| `aurum dashboard [--port 8501]` | Streamlit dashboard, on 127.0.0.1 only. |
+| `aurum api [--port 8000]` | Read-only HTTP API, on 127.0.0.1 only. |
+| `aurum ask "QUESTION" [--offline]` | Ask the assistant. |
+| `aurum assistant-eval [--mode offline\|llm]` | Score the assistant on 10 reference questions. |
+| `aurum benchmark FOLDER [--repeat N] [--memory]` | Timed import into a temporary database. |
 
-Global option: `--db PATH` (default from `AURUM_DB_PATH`, see `.env.example`).
+Filters (same as the dashboard and the API): `--from YYYY-MM-DD --to YYYY-MM-DD
+--programme --donor --country --sector`. A period filters **expenses** by date; budgets
+always remain the approved budget for the **whole project duration**.
+
+Global option: `--db PATH` (default from `AURUM_DB_PATH`). Read commands refuse a
+database path that does not exist, instead of creating an empty one.
 
 ## Configuration
 
@@ -101,23 +98,46 @@ Environment variables only; no secret is needed. See [.env.example](.env.example
 | Variable | Default | Meaning |
 |---|---|---|
 | `AURUM_DB_PATH` | `var/aurum.sqlite` | SQLite database file. |
-| `AURUM_DATA_DIR` | `data/reference` | Output folder of `aurum generate`. |
-| `AURUM_OPERATOR` | `local-user` | Name recorded in the replacement log. |
+| `AURUM_DATA_DIR` | `data/reference` | Output folder of `aurum generate` (reference profile). |
+| `AURUM_OPERATOR` | `local-user` | Name recorded for replacements and reviews. |
+| `AURUM_OLLAMA_URL` | `http://127.0.0.1:11434` | Local Ollama server (must be localhost). |
+| `AURUM_OLLAMA_MODEL` | `qwen3:8b` | Assistant model. |
 
 ## Architecture
 
 ```
 Excel workbooks --> excel_reader --> rules --> importer --> SQLite (db)
-   (read-only)      (values +      (one       (batches,      |
-                     positions)    decision    hashes,       v
-                                   per row)    outcomes)   finance (single implementation of the indicators)
-                                                              |            provenance (trace, reconciliation)
-                                                              v
-                                                           reporting --> cli
+   (read-only)      (values,        (one        (batches,      |
+                     positions,      decision    hashes,       v
+                     aliases)        per row)    versions)   finance  <- single implementation
+                                                               |         of every indicator
+                                                               v
+                                       service (Pydantic models, one per view)
+                                        /        |         |          \\
+                                     CLI      API     dashboard    assistant tools
+                                                       exports      (read-only)
 ```
 
-Each module has one responsibility; see [CLAUDE.md](CLAUDE.md) for the module table.
-Money is stored as integer cents and never handled with float arithmetic.
+- **One implementation of the rules** (`money.py`, `rules.py`, `finance.py`); every view
+  reads through `service.py`, so a screen, its export and its API response always match.
+- **Money** is stored as integer cents, never handled with float arithmetic, never mixed
+  across currencies.
+- **History is append-only**: files, versions, rows, issues, reviews and replacements are
+  only ever inserted; the active version pointer is the only mutable value, and each of
+  its changes is logged.
+
+Module-by-module description: [CLAUDE.md](CLAUDE.md).
+
+## Documentation
+
+| Document | Content |
+|---|---|
+| [docs/FINANCE.md](docs/FINANCE.md) | Financial rules: money, indicators, row decisions, reviews, versions, reconciliation. |
+| [docs/INDICATORS.md](docs/INDICATORS.md) | Indicator dictionary. |
+| [docs/POWERBI.md](docs/POWERBI.md) | Reproducible Power BI recipe from the CSV exports. |
+| [docs/ASSISTANT.md](docs/ASSISTANT.md) | The local assistant: guarantees, tools, evaluation results. |
+| [docs/DEMO.md](docs/DEMO.md) | Five-minute demonstration script. |
+| [docs/PLAN.md](docs/PLAN.md) | Milestones, decisions, measurements, known limits. |
 
 ## Quality checks
 
@@ -129,8 +149,6 @@ uv run ruff format --check .
 
 ## Limits
 
-Milestone 1 handles grants in EUR, one fixed workbook layout and three projects. There is
-no API, dashboard, export or assistant yet, and no performance figure is claimed before it
-is measured. Files are limited to 20 MB, 50 columns and 100,000 expense rows; amounts to
-100 billion. The database has no migration tool yet: after an upgrade that changes the
-schema, delete `var/aurum.sqlite` and import again. See the "Known limits" section of [docs/PLAN.md](docs/PLAN.md).
+AURUM is a demonstrator, not a production system: grants in EUR only, a single local
+user, SQLite, no authentication, no schema migrations, and figures measured on synthetic
+files only. The full list is in the "Known limits" section of [docs/PLAN.md](docs/PLAN.md).
