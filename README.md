@@ -27,6 +27,12 @@ everything else works without it, and without a GPU.
 
 The step-by-step script is in [docs/DEMO.md](docs/DEMO.md).
 
+![Portfolio overview](docs/screenshots/01-overview.png)
+
+More screenshots of the running dashboard (Projects drill-down, Import history,
+Exceptions, Reports, Ask Aurum with a real local-model answer) are in
+[docs/screenshots](docs/screenshots).
+
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/) (it installs the right Python by itself).

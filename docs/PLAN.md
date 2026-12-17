@@ -1,115 +1,141 @@
 # AURUM - plan and real state
 
-Last update: 2026-12-17.
+Last update: 2026-12-17. Everything below was run on the development machine unless
+stated otherwise; nothing is claimed without a test or a command output behind it.
 
 ## Milestones
 
 | # | Milestone | State |
 |---|---|---|
-| 1 | Three synthetic workbooks -> SQLite -> balances -> CLI report -> traceability, with tests and README | **Done** (see "Milestone 1 evidence") |
-| 2 | 30 workbooks, column variants, import history, anomaly handling and review trail, reconciliation; then measure the import of 300 workbooks on a separate data set | **Done** (see "Milestone 2 evidence") |
-| 3 | FastAPI + Pydantic API, Streamlit dashboard (Overview, Projects, Import history, Exceptions, Reports), filters, drill-down to the Excel source, CSV exports for Power BI and an indicator dictionary | Planned |
-| 4 | Local assistant (Ollama, Qwen3 8B by default, configurable) with read-only, validated tools; reference questions EN/FR; accuracy measured on amounts and sources | Planned |
-| 5 | End-to-end tests, documentation, limits, 5-minute demo script, authentic screenshots | Planned |
+| 1 | Three synthetic workbooks -> SQLite -> balances -> CLI report -> traceability, with tests and README | **Done** |
+| 2 | 30 workbooks, column variants, import history, anomaly handling and review trail, reconciliation; measurement of 300 workbooks on a separate data set | **Done** |
+| 3 | Read-only FastAPI API, Streamlit dashboard (Overview, Projects, Import history, Exceptions, Reports), filters, drill-down to the Excel source, CSV exports for Power BI, indicator dictionary | **Done** (Power BI recipe not tested in Power BI Desktop) |
+| 4 | Local assistant (Ollama, `qwen3:8b` by default, configurable), read-only validated tools, reference questions EN/FR, accuracy measured | **Done** (see docs/ASSISTANT.md) |
+| 5 | End-to-end tests, documentation, limits, five-minute demo script, authentic screenshots | **Done** |
 
-## Milestone 1 evidence
+## Evidence
 
-- Reference case reproduced: portfolio 15,000.00 EUR budget, 13,000.00 retained,
-  2,000.00 balance, 86.67 % utilization; project B overrun 500.00; project C rate n/a.
-- An exact duplicate (project A) and an invalid amount (project B) are stored, explained
-  and excluded from totals.
-- Second import: all files `unchanged`, no row added, same totals.
-- Provenance: `aurum trace AGR-SN-001 EXP-A-002` -> file, SHA-256, `Expenses` row 3,
-  original cells A3:G3, batch and decision.
-- Reconciliation: rows in each Excel sheet = rows stored = sum of decisions; report
-  figures = accepted amount of each active file (two independent queries).
-- Tests: 92 pytest tests pass on Windows 10 (Python 3.13.18) and on Ubuntu under WSL
-  (Python 3.12.3); Ruff lint and format clean.
-- Generated workbooks are byte-identical on Windows and Ubuntu (golden SHA-256 test).
+### Tests
 
-## Milestone 2 evidence
+- The full pytest suite passes on Windows 10 (Python 3.13.18) and on Ubuntu under WSL
+  (Python 3.12.3); counts are recorded in the commit messages.
+- Ruff lint and format are clean.
+- Generated workbooks are byte-identical on Windows and Ubuntu (golden SHA-256 tests
+  for the 3 reference files and for the 30-file portfolio).
 
-- `aurum generate --profile portfolio`: 30 workbooks in 4 layouts (standard English,
-  French with title rows, alternative English, re-ordered columns), each with a Budget
-  sheet; 12 anomaly kinds injected 4 times each; one project in five left clean.
-- The generator writes a manifest of expected results, computed without the import
-  rules. Tests compare the import with it: budgets, retained expenses, row decisions and
-  every (Excel row, rule code) pair match exactly for the 30 projects.
-- New: budget lines (must add up to the approved budget), human review of pending rows
-  (`aurum review`), exceptions with effect and proposed action (`aurum exceptions`),
-  comparison before replacement (`aurum compare`), project sheet (`aurum project`),
-  documents charged to several projects, budget overruns.
+### Milestone 1 - reference case
+
+Portfolio 15,000.00 EUR budget, 13,000.00 retained, 2,000.00 balance, 86.67 %
+utilization; project B overrun 500.00; project C rate n/a. The exact duplicate and the
+invalid amount are stored, explained and excluded. A second import changes nothing.
+`aurum trace AGR-SN-001 EXP-A-002` gives file, SHA-256, `Expenses` row 3, original cells.
+
+### Milestone 2 - portfolio, reviews, measurement
+
+- 30 workbooks in four layouts, each with a Budget sheet; 12 anomaly kinds injected 4
+  times each; one project in five left clean.
+- The generator's manifest, computed without the import rules, is the test oracle:
+  budgets, retained expenses, row decisions, every (Excel row, rule code) pair, budget
+  line usage and documents counted twice all match for the 30 projects.
 - Measurement on a separate set (`aurum generate --profile scale`, seed 20260303):
-  300 workbooks, 5,261 expense rows, 8.9 MB.
+  300 workbooks, 5,291 expense rows, 8,652,201 bytes, final code (commit 3735477):
 
   | Machine | Run 1 | Run 2 | Run 3 | Checks |
   |---|---:|---:|---:|---|
-  | Windows 10, AMD Family 23 Model 113, 12 logical CPUs, Python 3.13.18, project on drive G: | 8.28 s | 7.53 s | 9.10 s | OK (300 imported, reconciliation and cross-check OK) |
+  | Windows 10, AMD Family 23 Model 113, 12 logical CPUs, Python 3.13.18, project on drive G: | 7.60 s | 9.17 s | 7.67 s | OK (300 imported, reconciliation and independent recomputation OK) |
 
-  Peak Python memory during one extra run with `tracemalloc` (which slows the run to
-  21.8 s): 15 MB. This covers Python allocations only, not the whole process.
-  These figures describe these synthetic files (about 17 rows each) on this machine
-  only; real workbooks with more rows, formatting or formulas will differ.
+  Peak Python memory in one extra run with `tracemalloc` (which slows it to 22.4 s):
+  14 MB, Python allocations only. These synthetic files hold about 18 rows each; real
+  workbooks with more rows, formatting or formulas will differ. No other claim is made.
 
-## Adversarial review of milestone 1
+### Milestone 3 - API, dashboard, exports
 
-A multi-agent review (finance, import integrity, security/privacy, test quality; each
-followed by an independent verifier that tried to refute the findings) reported 48
-findings: 45 confirmed, 2 plausible, 1 refuted. Fixed, each with a test:
+- `service.py` is the single read layer used by the CLI, the API, the dashboard, the
+  exports and the assistant. Tests check that the API, the exports and the dashboard
+  show the same figures as `service.portfolio` for the same Scope (period and filters).
+- Exports neutralise formula injection (`=`, `+`, `-`, `@` prefixed with a quote) and
+  write `export_manifest.json` (scope, data version, totals, row counts, SHA-256).
+- The dashboard was run for real and captured with headless Chrome
+  (`scripts/capture_screenshots.py`): `docs/screenshots/01` to `06`.
+  `07-ask-aurum-llm-answer.jpg` captures a real `qwen3:8b` answer in the dashboard.
 
-- a single bad file (huge amount, unreadable file, merged cells) crashed the whole batch;
-- amounts were unbounded (decimal and 64-bit overflow);
-- with `--replace`, two versions of a project in one folder were resolved by file-name order;
-- letter case in project ids and expense references allowed double counting;
-- a replacement overwrote the previous budget (now kept in `project_version`);
-- the per-file reconciliation could never fail (now compares the Excel row count);
-- text amounts were rounded by the float tolerance; non-ASCII digits were accepted;
-- formulas without a calculated value, hidden rows and unlabelled columns were invisible;
-- `clean()` let Unicode direction overrides reach the terminal;
-- `generate` could overwrite an edited workbook silently;
-- weak tests (macro test passing for the wrong reason, untested pending rows).
+### Milestone 4 - assistant
 
-Deferred, documented as limits: the content of a conflicting version is not stored for
-comparison (a `diff` command is planned with the review trail in milestone 2); file paths
-are stored as typed.
+Offline mode 10/10 on the reference questions. Real `qwen3:8b` runs (Ollama 0.40.19,
+NVIDIA GeForce RTX 5070 12 GB): 7/10, 7/10, then 9/10 after fixes guided by these same
+questions (optimistic; details and failures in docs/ASSISTANT.md).
+
+## Adversarial reviews
+
+Each milestone was reviewed by parallel reviewers (finance, import, security/privacy,
+tests), each followed by an independent verifier asked to refute the findings.
+
+- **Milestone 1**: 48 findings, 45 confirmed. Fixed with tests: a bad file crashed the
+  batch; unbounded amounts; `--replace` resolved by file-name order; letter case allowed
+  double counting; replacement overwrote the previous budget; a reconciliation that could
+  not fail; text amounts rounded; formulas, hidden rows and unlabelled columns invisible;
+  Unicode direction overrides on the terminal; silent overwrite by `generate`.
+- **Milestone 2**: 45 findings, 43 confirmed. Fixed with tests: a review could accept a
+  foreign-currency row into EUR totals (now refused, and totals only count rows in the
+  project currency); the cross-check reused the report query (now an independent Python
+  recomputation); budget lines did not add up when a row was accepted off-line (now an
+  "(unallocated)" line); the same invoice twice in one project was not detected;
+  placeholders such as `N/A` counted as supporting documents; totals rows were imported as
+  expenses; a misnamed Budget sheet was ignored silently; `compare` hid changes on
+  duplicated references, rows without reference, budget lines and dropped reviews; exit
+  codes hid rejected files and errors; a mistyped `--db` created an empty database.
+- **Milestones 3-5**: see "Final review" below.
 
 ## Decisions taken (and why)
 
 | Decision | Reason | Revisit when |
 |---|---|---|
-| Integer cents in SQLite, `Decimal` for ratios | Exact sums, no float drift; SQLite has no exact decimal type | Multi-currency with FX rates (needs rate + date + source) |
-| SQLAlchemy **Core**, no ORM | SQL stays visible and explainable; parameterised queries by construction | Never required; ORM only if the model grows a lot |
-| `argparse`, no CLI framework | No extra dependency for six commands | If the CLI grows significantly |
-| pandas not added yet | Not needed for three workbooks; openpyxl gives exact cell positions | Milestone 2-3 (column variants, exports) if it simplifies code |
-| One transaction per file | A failing file never leaves half its rows behind; other files continue | - |
-| Changed version = `conflict` until `--replace --reason` | A modified workbook must never be added silently | Milestone 2 may add a review screen |
-| `REFERENCE_REUSED` puts **both** rows in pending | No basis to choose which one is right | When a review workflow exists |
-| Missing supporting document = pending (not counted) | Unsupported expenses are typically ineligible in grant audits | If the organisation's rule differs (configurable rule set) |
-| Reproducible `.xlsx` stored uncompressed, fixed zip metadata | Same SHA-256 on every OS, so file identity is stable in tests and demos | - |
-| Python >= 3.12 | Works with Ubuntu 24.04 system Python and the uv-managed 3.13 on Windows | - |
-| Several versions of one project in a batch = conflict for all | The file-name order must never decide which version wins | - |
-| Project ids normalised to upper case, references compared case-insensitively | Letter case must never create a second project or hide a duplicate | - |
-| Size limits (20 MB, 50 columns, 100,000 rows, 100 bn per amount) | Protects against malicious files and keeps sums inside 64-bit integers | Milestone 2 measurements |
-| Workbooks parsed twice (values, then formulas) | A formula never calculated by Excel must not look like an empty cell | If the 300-file measurement shows it matters |
-| CLI output ASCII only | Works in any Windows console code page | UI milestone |
+| Integer cents in SQLite, `Decimal` for ratios | Exact sums, no float drift | FX conversion (rate, date and source needed) |
+| SQLAlchemy **Core**, no ORM | SQL stays visible and explainable; parameterised by construction | If the model grows a lot |
+| One read layer (`service.py`) with Pydantic models | A screen, its export, the API and the assistant cannot disagree | - |
+| Dashboard calls the core in-process (not through the API) | One process to start for the demo; same functions as the API, so same figures | Multi-user deployment |
+| API read-only, 127.0.0.1 by default | Writes keep their audit trail through CLI/dashboard; nothing exposed | Authentication and roles exist |
+| Append-only history, one mutable pointer per project | Every past figure can be rebuilt | - |
+| Changed version = conflict until `--replace --reason`; several versions in one batch = conflict for all | A modified workbook is never added silently; file-name order never decides | Review screen for conflicts |
+| Only pending rows can be reviewed; rows in another currency never accepted | Wrong data is fixed at the source; currencies are never added | Per-donor rules |
+| Totals count accepted rows **in the project currency** only | Second guard against currency mixing | FX support |
+| Independent Python recomputation for the cross-check | A shared query would hide a shared mistake | - |
+| Explicit alias lists for layouts, never guessing from content | Predictable, explainable recognition | More real layouts |
+| Size limits (20 MB, 50 columns, 100,000 rows, 500 budget lines, 100 bn per amount) | Malicious files; sums inside 64-bit integers | Real-world measurements |
+| Workbooks parsed twice (values, then formulas) | A formula never calculated must not look empty | If measurement shows it matters |
+| Assistant: tools only, figures from tools, text checked, offline fallback | A model never becomes a source of figures | Larger models, held-out evaluation |
+| Python >= 3.12 | Ubuntu 24.04 system Python and uv-managed 3.13 on Windows | - |
 
-## Known limits (milestone 1)
+## Known limits
 
-- Grants in EUR only; other currencies are isolated (pending), projects in another
-  currency are rejected.
-- Formula cells are read through their cached value; a formula never calculated by Excel
-  is rejected with an explicit reason, and its text is kept in the provenance.
-- All files of a batch are loaded in memory before storing (needed to detect several
-  versions of a project); to be measured with 300 files.
-- No schema migration tool: delete the database after a schema change.
-- The content of a conflicting version is not stored, so it cannot be compared yet.
-- No manual validation of pending rows yet (planned with a logged review trail).
-- No period filter yet: budgets are for the whole project duration.
-- Performance not measured yet: no claim is made before the 300-file measurement.
+- Grants in EUR only; no FX; no commitments, guarantees or loans.
+- One local user; no authentication or roles; the API is read-only and local; the
+  dashboard writes (imports, reviews) without login. Not for a shared server as is.
+- SQLite and no schema migration tool: delete the database after a schema change.
+- Reviews do not carry over to a replacement version (the comparison counts them).
+- Amount formats: text amounts with a comma (`1.234,50`) are rejected, never guessed.
+- All files of a batch are loaded in memory before storing (measured fine at 300 small
+  files only).
+- Cross-file duplicates are detected only with the same supplier, document and amount.
+- The Power BI recipe was written from the CSV structure and not tested in Power BI
+  Desktop; no PBIX file exists.
+- Assistant: 10 reference questions only, and the fixes were guided by them; one
+  remaining real-model failure (ambiguous question answered instead of clarified);
+  answers in LLM mode take several seconds and depend on the GPU; the model's text is
+  shown as plain text, so its Markdown marks (`**`) appear as such.
+- Dashboard: on narrow screens (about 800 px) large amounts wrap inside the metric
+  cards; the file-upload path of the import page has no automated test (Streamlit's
+  test harness cannot drive uploads).
+- All measurements and screenshots come from synthetic data on one machine.
 
-## Next step (written at the end of milestone 1)
+## Final review
 
-Milestone 2: generate 30 workbooks with column-name variants and the full list of
-injected anomalies (duplicates, out-of-period dates, invalid amounts, unexpected currency,
-missing document, unknown reference, overrun), add the review trail for pending rows, then
-build a separate 300-workbook data set and measure the import time.
+See the commit message of the final commit for the adversarial review of milestones
+3 to 5 and its fixes.
+
+## Next steps (possible)
+
+- A held-out set of assistant questions to measure generalisation honestly.
+- Test the Power BI recipe in Power BI Desktop and add screenshots.
+- PostgreSQL, authentication and roles, scheduled imports, for a shared deployment.
+- FX support with dated, sourced exchange rates.
