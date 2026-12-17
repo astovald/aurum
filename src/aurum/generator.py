@@ -86,7 +86,7 @@ def write_project_workbook(
     workbook.properties.created = FIXED_TIMESTAMP
     buffer = io.BytesIO()
     workbook.save(buffer)
-    content = _make_reproducible(buffer.getvalue())
+    content = make_reproducible(buffer.getvalue())
     if path.exists() and not overwrite and path.read_bytes() != content:
         raise FileExistsError(f"{path} exists with different content")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,7 +109,7 @@ def _project_rows(project: ProjectSpec) -> list[tuple[str, object]]:
     ]
 
 
-def _make_reproducible(xlsx_bytes: bytes) -> bytes:
+def make_reproducible(xlsx_bytes: bytes) -> bytes:
     """Rewrite the zip so identical content gives identical bytes on every OS.
 
     An .xlsx file is a zip archive. Three things would otherwise vary between runs or

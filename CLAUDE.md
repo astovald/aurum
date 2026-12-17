@@ -20,12 +20,19 @@ data only**: fictional organisation, donors, partners, suppliers and projects.
 
 ```
 uv sync                                   # install (Python >= 3.12, locked deps)
-uv run aurum generate                     # write synthetic workbooks to data/reference
+uv run aurum generate                     # 3 reference workbooks -> data/reference
+uv run aurum generate --profile portfolio # 30 varied workbooks + updates + manifest
+uv run aurum generate --profile scale     # 300 workbooks for measurement (separate set)
 uv run aurum import data/reference        # import into SQLite (AURUM_DB_PATH)
 uv run aurum report                       # portfolio report
-uv run aurum reconcile                    # per-file row reconciliation
-uv run aurum trace AGR-SN-001 EXP-A-002   # provenance of one expense
+uv run aurum project AGR-SN-100           # one project, with budget lines
+uv run aurum exceptions                   # anomalies, effect on totals, proposed actions
+uv run aurum review 12 --accept --reason "..."   # human decision on a pending row
+uv run aurum compare FILE.xlsx            # diff with the active version, imports nothing
+uv run aurum reconcile                    # per-file row reconciliation + cross-check
+uv run aurum trace AGR-SN-001 EXP-A-002   # provenance of one expense (or --row ID)
 uv run aurum history                      # every imported file and its outcome
+uv run aurum benchmark data/scale300      # timed import into a temporary database
 uv run pytest -q                          # tests
 uv run ruff check . ; uv run ruff format --check .
 ```
@@ -37,13 +44,18 @@ On this Windows machine the uv cache and the project are on different drives: se
 
 | Module | Role |
 |---|---|
-| `workbook_format.py` | Expected sheets and columns (shared by generator and reader). |
-| `generator.py` | Reproducible synthetic workbooks (fixed seed, byte-identical on every OS). |
-| `excel_reader.py` | Reads workbook bytes into values + Excel positions. Refuses non-.xlsx and macros. |
+| `workbook_format.py` | Expected sheets and columns, with explicit English/French alias lists. |
+| `generator.py` | Milestone 1 reference workbooks (fixed seed, byte-identical on every OS). |
+| `portfolio_generator.py` | 30/300 varied workbooks with injected anomalies and a manifest of expected results (test oracle). |
+| `excel_reader.py` | Reads workbook bytes into values + Excel positions; finds the header row; refuses non-.xlsx and macros. |
 | `rules.py` | Row validation: one explicit decision per row, issues with severity. |
 | `importer.py` | Batches: load all files, refuse several versions of one project, then store each file in its own transaction with an outcome (imported/unchanged/conflict/replacement/rejected). |
 | `db.py` | SQLite schema (SQLAlchemy Core). Money = integer cents. Append-only history; `project_version` keeps each version's budget. No migrations: delete the DB after a schema change. |
-| `finance.py` | **Single implementation** of the financial indicators. |
+| `finance.py` | **Single implementation** of the indicators; `effective_rows()` applies human reviews. |
+| `review.py` | Accept/reject a pending row with a reason (append-only). |
+| `exceptions.py` | Row issues with effect and action, overruns, documents charged to several projects. |
+| `compare.py` | Diff a workbook with the active version before a replacement. |
+| `benchmark.py` | Timed import into a temporary database. |
 | `provenance.py` | Trace, reconciliation (Excel row count vs stored rows) and report-vs-file cross-check. |
 | `reporting.py` | Text rendering only (no computation), sanitises untrusted text. |
 | `cli.py` | argparse entry point `aurum`. |

@@ -1,7 +1,8 @@
 """SQLite schema (SQLAlchemy Core). Money is always INTEGER cents.
 
 History tables are append-only: import_batch, source_file, project_version,
-expense_row, row_issue and replacement are only ever inserted into. The one mutable
+budget_line, expense_row, row_issue, row_review and replacement are only ever inserted
+into. The one mutable
 value is project.active_file_id, which says which file version currently feeds the
 totals; every change of that pointer is logged in the replacement table.
 
@@ -51,6 +52,9 @@ source_file = Table(
     Column("outcome_code", String),
     Column("message", Text),
     Column("rows_in_sheet", Integer),  # data rows of the Expenses sheet, from Excel
+    Column("expense_sheet", String),  # sheet name as written, e.g. "Dépenses"
+    Column("header_row", Integer),  # Excel row of the expense header
+    Column("column_map_json", Text),  # how each column was understood
     Column("same_as_file_id", ForeignKey("source_file.id")),  # for 'unchanged'
 )
 
@@ -72,6 +76,19 @@ project_version = Table(
     Column("approved_budget_cents", Integer, nullable=False),
     Column("currency", String(3), nullable=False),
     Column("budget_cell", String, nullable=False),  # e.g. "Project!B10"
+)
+
+# Approved budget lines of one file version (optional "Budget" sheet).
+budget_line = Table(
+    "budget_line",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("file_id", ForeignKey("project_version.file_id"), nullable=False, index=True),
+    Column("line_code", String, nullable=False),
+    Column("label", String, nullable=False),
+    Column("amount_cents", Integer, nullable=False),
+    Column("sheet_name", String, nullable=False),
+    Column("row_number", Integer, nullable=False),
 )
 
 # One row per project: which file version is active.
@@ -110,6 +127,19 @@ row_issue = Table(
     Column("severity", String, nullable=False),
     Column("message", Text, nullable=False),
     Column("observed", Text, nullable=False),
+)
+
+# Human review of a pending row. The latest review of a row decides whether it counts;
+# earlier reviews stay as history. The imported decision itself is never changed.
+row_review = Table(
+    "row_review",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("expense_row_id", ForeignKey("expense_row.id"), nullable=False, index=True),
+    Column("decision", String, nullable=False),  # accepted | rejected
+    Column("reason", Text, nullable=False),
+    Column("operator", String, nullable=False),
+    Column("reviewed_at", String, nullable=False),
 )
 
 replacement = Table(

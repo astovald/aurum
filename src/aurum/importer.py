@@ -23,9 +23,14 @@ from sqlalchemy import Connection, Engine, insert, select, update
 
 from aurum import db
 from aurum.excel_reader import ParsedWorkbook, WorkbookError, as_date, as_text, read_workbook
-from aurum.money import AmountError, parse_amount_cents
-from aurum.rules import SUPPORTED_CURRENCIES, CheckedRow, ProjectContext, check_rows
-from aurum.workbook_format import PROJECT_SHEET
+from aurum.money import AmountError, format_money, parse_amount_cents
+from aurum.rules import (
+    SUPPORTED_CURRENCIES,
+    CheckedRow,
+    ProjectContext,
+    check_rows,
+    comparison_key,
+)
 
 _PROJECT_ID = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,39}$")
 
@@ -75,6 +80,7 @@ class LoadedFile:
     size_bytes: int | None = None
     parsed: ParsedWorkbook | None = None
     project: dict | None = None
+    budget_lines: list[dict] | None = None  # None when the workbook has no Budget sheet
     error: WorkbookError | None = None
 
     @property
@@ -139,6 +145,7 @@ def load_file(path: Path) -> LoadedFile:
     try:
         item.parsed = read_workbook(path.name, data)
         item.project = parse_project(item.parsed)
+        item.budget_lines = parse_budget_lines(item.parsed, item.project)
     except WorkbookError as exc:
         item.error = exc
     except Exception as exc:  # safety net: an unexpected parsing error rejects one file
@@ -166,7 +173,7 @@ def parse_project(parsed: ParsedWorkbook) -> dict:
         "end_date": end,
         "approved_budget_cents": _parse_budget(raw["approved_budget"]),
         "currency": _parse_project_currency(raw["currency"]),
-        "budget_cell": f"{PROJECT_SHEET}!{parsed.project_cells['approved_budget']}",
+        "budget_cell": parsed.project_cells["approved_budget"],
     }
 
 
@@ -189,6 +196,41 @@ def _parse_budget(value: object) -> int:
     if cents < 0:
         raise WorkbookError("INVALID_BUDGET", "approved budget is negative")
     return cents
+
+
+def parse_budget_lines(parsed: ParsedWorkbook, project: dict) -> list[dict] | None:
+    """Validate the optional Budget sheet. Its lines must add up to the approved budget,
+    otherwise nobody can tell which figure is right: the whole file is rejected."""
+    if parsed.budget_lines is None:
+        return None
+    lines, seen = [], set()
+    for row in parsed.budget_lines:
+        code = as_text(row.value("line_code"))
+        where = f"{row.sheet}!row {row.row_number}"
+        if not code:
+            raise WorkbookError("INVALID_BUDGET_LINE", f"{where}: budget line without code")
+        if comparison_key(code) in seen:
+            raise WorkbookError("INVALID_BUDGET_LINE", f"{where}: line code {code!r} repeated")
+        seen.add(comparison_key(code))
+        amount = _parse_budget(row.value("amount"))
+        lines.append(
+            {
+                "line_code": code,
+                "label": as_text(row.value("label")),
+                "amount_cents": amount,
+                "sheet_name": row.sheet,
+                "row_number": row.row_number,
+            }
+        )
+    total = sum(line["amount_cents"] for line in lines)
+    if total != project["approved_budget_cents"]:
+        currency = project["currency"]
+        raise WorkbookError(
+            "BUDGET_LINES_MISMATCH",
+            f"budget lines add up to {format_money(total, currency)} but the approved budget "
+            f"is {format_money(project['approved_budget_cents'], currency)}",
+        )
+    return lines
 
 
 def _parse_project_currency(value: object) -> str:
@@ -353,11 +395,17 @@ def _earlier_file_with_same_content(conn: Connection, item: LoadedFile) -> int |
 def _store_version(conn: Connection, file_id: int, item: LoadedFile) -> None:
     """Store the project metadata of this file version, then all its rows."""
     conn.execute(insert(db.project_version).values(file_id=file_id, **item.project))
+    for line in item.budget_lines or []:
+        conn.execute(insert(db.budget_line).values(file_id=file_id, **line))
+    line_keys = None
+    if item.budget_lines is not None:
+        line_keys = frozenset(comparison_key(line["line_code"]) for line in item.budget_lines)
     context = ProjectContext(
         project_id=item.project["project_id"],
         currency=item.project["currency"],
         start_date=item.project["start_date"],
         end_date=item.project["end_date"],
+        budget_line_keys=line_keys,
     )
     for row in check_rows(item.parsed.expense_rows, context):
         _store_row(conn, file_id, row)
@@ -397,7 +445,12 @@ def _raw_json(row: CheckedRow) -> str:
     """Original cells with their Excel column (and formula, if any), as JSON."""
     cells = []
     for cell in row.source.cells:
-        entry = {"column": cell.column, "header": cell.header, "value": _json_value(cell.value)}
+        entry = {
+            "column": cell.column,
+            "header": cell.source_header,
+            "field": cell.header or None,
+            "value": _json_value(cell.value),
+        }
         if cell.formula is not None:
             entry["formula"] = cell.formula
         cells.append(entry)
@@ -433,10 +486,23 @@ def _record_file(
             outcome_code=code,
             message=message,
             rows_in_sheet=None if item.parsed is None else item.parsed.rows_in_sheet,
+            expense_sheet=None if item.parsed is None else item.parsed.expense_sheet,
+            header_row=_header_row(item),
+            column_map_json=_column_map_json(item),
             same_as_file_id=same_as_file_id,
         )
     ).inserted_primary_key[0]
     return FileResult(file_id, item.path.name, item.project_id, outcome, code, message)
+
+
+def _header_row(item: LoadedFile) -> int | None:
+    header = None if item.parsed is None else item.parsed.header
+    return None if header is None else header.row_number
+
+
+def _column_map_json(item: LoadedFile) -> str | None:
+    header = None if item.parsed is None else item.parsed.header
+    return None if header is None else json.dumps(header.column_map(), ensure_ascii=False)
 
 
 def _now() -> str:

@@ -6,9 +6,13 @@ before printing.
 """
 
 import unicodedata
+from collections import Counter
 
 from aurum import SYNTHETIC_DATA_NOTICE
-from aurum.finance import BudgetStatus, PortfolioTotals, ProjectFinancials
+from aurum.benchmark import BenchmarkRun
+from aurum.compare import Comparison
+from aurum.exceptions import RowException, SharedDocument
+from aurum.finance import BudgetLineUsage, BudgetStatus, PortfolioTotals, ProjectFinancials
 from aurum.importer import BatchResult
 from aurum.money import format_amount, format_money, format_percent
 from aurum.provenance import FileReconciliation, RowTrace, TotalsCheck
@@ -190,19 +194,23 @@ def render_totals_check(checks: list[TotalsCheck]) -> str:
     return "\n".join(lines)
 
 
-def render_trace(project_id: str, reference: str, traces: list[RowTrace]) -> str:
+def render_trace(title: str, traces: list[RowTrace]) -> str:
     if not traces:
-        return f"No stored row with reference {clean(reference)} for project {clean(project_id)}."
-    out = [f"Trace for {clean(project_id)} / {clean(reference)}"]
+        return f"No stored row for {clean(title)}."
+    out = [f"Trace for {clean(title)}"]
     for t in traces:
         amount = (
             "-"
             if t.amount_cents is None
             else format_money(t.amount_cents, clean(t.currency or "?"))
         )
+        decision = t.import_decision
+        if t.decision != t.import_decision:
+            decision += f" at import -> {t.decision} after review"
         out += [
             "",
-            f"  Decision        : {t.decision} | counted in totals: "
+            f"  Row id          : #{t.row_id}",
+            f"  Decision        : {decision} | counted in totals: "
             f"{'yes' if t.counted_in_totals else 'no'}",
             f"  Amount (parsed) : {amount}",
             f"  Excel source    : {clean(t.excel_location)}",
@@ -217,11 +225,18 @@ def render_trace(project_id: str, reference: str, traces: list[RowTrace]) -> str
                 f"  Issue           : [{severity}] {code} - {clean(message)}"
                 f" (observed: {clean(observed)!r})"
             )
+        for decision_, reason, operator, at in t.reviews:
+            out.append(
+                f"  Review          : {decision_} by {clean(operator)} at {at}: {clean(reason)}"
+            )
     return "\n".join(out)
 
 
 def _render_cell(row_number: int, cell: dict) -> str:
     header = clean(cell["header"]) or "(no header)"
+    field = cell.get("field")
+    if field and field != cell["header"]:
+        header += f" [{field}]"
     text = f"    {cell['column']}{row_number} {header} = {clean(repr(cell['value']))}"
     if "formula" in cell:
         text += f"  [formula {clean(cell['formula'])}]"
@@ -243,3 +258,183 @@ def render_history(rows: list) -> str:
     ]
     headers = ["Batch", "Started (UTC)", "File#", "File", "Project", "Outcome", "SHA-256"]
     return "\n".join(["Import history", *_table(headers, table_rows, right={0, 2})])
+
+
+def render_exceptions(
+    rows: list[RowException], overruns: list[ProjectFinancials], shared: list[SharedDocument]
+) -> str:
+    out = [
+        "AURUM - Exceptions (active file versions)",
+        f"[{SYNTHETIC_DATA_NOTICE}]",
+        "An exception is a point to check, never evidence of fraud.",
+        "",
+    ]
+    by_severity = Counter(e.severity for e in rows)
+    summary = ", ".join(f"{n} {s}" for s, n in sorted(by_severity.items())) or "none"
+    out.append(f"Row issues: {len(rows)} ({summary})")
+    table = [
+        [
+            f"#{e.row_id}",
+            clean(e.project_id),
+            f"{clean(e.sheet_name)}!{e.row_number}",
+            e.severity,
+            e.rule_code,
+            _short(clean(e.observed), 24),
+            e.impact,
+            e.action,
+        ]
+        for e in rows
+    ]
+    out += _table(
+        [
+            "Row",
+            "Project",
+            "Excel",
+            "Severity",
+            "Rule",
+            "Observed",
+            "Effect on totals",
+            "Proposed action",
+        ],
+        table,
+        right=set(),
+    )
+    out += ["", f"Budget overruns: {len(overruns)}"]
+    out += [
+        f"  {clean(p.project_id)}: retained {format_money(p.retained_cents, p.currency)} for a "
+        f"budget of {format_money(p.budget_cents, p.currency)} "
+        f"(over by {format_money(p.overrun_cents, p.currency)}). "
+        "Check the eligibility of the latest expenses or a budget amendment."
+        for p in overruns
+    ]
+    out += ["", f"Same document retained in several projects: {len(shared)}"]
+    for doc in shared:
+        where = ", ".join(f"{clean(p)} row #{rid} (Excel row {n})" for p, rid, n in doc.occurrences)
+        out.append(
+            f"  {clean(doc.supplier)} / {clean(doc.document_ref)} / "
+            f"{format_money(doc.amount_cents, doc.currency)}: {where}. "
+            "Check that one invoice is not charged twice, or document the split."
+        )
+    out += [
+        "",
+        "Trace a row: aurum trace --row ID | Review a pending row: "
+        "aurum review ID --accept|--reject --reason TEXT",
+    ]
+    return "\n".join(out)
+
+
+def _short(text: str, width: int) -> str:
+    return text if len(text) <= width else text[: width - 3] + "..."
+
+
+def render_comparison(result: Comparison) -> str:
+    out = [f"Compare {clean(result.file_name)} with the active version"]
+    if result.status != "different":
+        project = clean(result.project_id or "-")
+        return "\n".join([*out, f"  {result.status}: {clean(result.message)} ({project})"])
+    out += [
+        f"  Project  : {clean(result.project_id)}",
+        f"  Budget   : {format_amount(result.budget_before)} -> "
+        f"{format_amount(result.budget_after)}",
+        f"  Retained : {format_amount(result.retained_before)} -> "
+        f"{format_amount(result.retained_after)} (new version, before any review)",
+        f"  Rows     : {len(result.changes)} change(s)",
+    ]
+    for change in result.changes:
+        details = "; ".join(clean(d) for d in change.details)
+        out.append(
+            f"    {change.kind:<8} {clean(change.reference)}" + (f"  {details}" if details else "")
+        )
+    out.append(
+        "Nothing was imported. To switch versions deliberately: "
+        'aurum import FILE --replace --reason "..."'
+    )
+    return "\n".join(out)
+
+
+def render_project(
+    project: ProjectFinancials, version, lines: list[BudgetLineUsage], issue_count: int
+) -> str:
+    out = [
+        f"Project {clean(project.project_id)} - {clean(project.project_name)}",
+        f"[{SYNTHETIC_DATA_NOTICE}]",
+        f"  Donor / programme : {clean(project.donor)} / {clean(project.programme)}",
+        f"  Country / sector  : {clean(project.country)} / {clean(project.sector)}",
+        f"  Period            : {version.start_date} to {version.end_date} "
+        "(budget covers the whole period)",
+        f"  Active file       : #{version.file_id} {clean(version.file_name)}, "
+        f"budget cell {clean(version.budget_cell)}",
+        f"  Budget            : {format_money(project.budget_cents, project.currency)}",
+        f"  Retained          : {format_money(project.retained_cents, project.currency)}",
+        f"  Balance           : {format_money(project.balance_cents, project.currency)}",
+        f"  Utilization       : {format_percent(project.utilization)}  ({_status_text(project)})",
+        f"  Row issues        : {issue_count} (aurum exceptions --project "
+        f"{clean(project.project_id)})",
+    ]
+    if not lines:
+        return "\n".join([*out, "  No Budget sheet: no budget lines to show."])
+    rows = [
+        [
+            clean(x.line_code),
+            clean(x.label),
+            format_amount(x.budget_cents),
+            format_amount(x.retained_cents),
+            format_amount(x.balance_cents),
+            format_percent(x.utilization),
+            clean(x.budget_cell),
+        ]
+        for x in lines
+    ]
+    out += [
+        "",
+        *_table(
+            ["Line", "Label", "Budget", "Retained", "Balance", "Utilization", "Source"],
+            rows,
+            right={2, 3, 4, 5},
+        ),
+    ]
+    return "\n".join(out)
+
+
+def render_benchmark(folder, runs: list[BenchmarkRun], env: dict[str, str]) -> str:
+    out = [
+        f"Benchmark: import of {clean(folder)} into a new temporary SQLite database",
+        "Environment: " + ", ".join(f"{k} {clean(v)}" for k, v in env.items()),
+    ]
+    rows = [
+        [
+            str(n),
+            str(r.files),
+            str(r.rows),
+            f"{r.seconds:.2f}",
+            f"{r.files / r.seconds:.1f}" if r.seconds else "-",
+            f"{r.rows / r.seconds:.0f}" if r.seconds else "-",
+            "-" if r.peak_python_mb is None else f"{r.peak_python_mb:.0f}",
+            "OK" if r.checks_ok else "MISMATCH",
+            ", ".join(f"{n} {o}" for o, n in sorted(r.outcomes.items())),
+        ]
+        for n, r in enumerate(runs, start=1)
+    ]
+    out += _table(
+        [
+            "Run",
+            "Files",
+            "Rows",
+            "Seconds",
+            "Files/s",
+            "Rows/s",
+            "Peak MB (Python)",
+            "Checks",
+            "Outcomes",
+        ],
+        rows,
+        right={0, 1, 2, 3, 4, 5, 6},
+    )
+    if runs:
+        best = min(r.seconds for r in runs)
+        worst = max(r.seconds for r in runs)
+        out.append(
+            f"Wall time: best {best:.2f} s, worst {worst:.2f} s over {len(runs)} run(s). "
+            "Valid for this machine and data set only."
+        )
+    return "\n".join(out)

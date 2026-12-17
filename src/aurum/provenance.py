@@ -6,15 +6,17 @@ from dataclasses import dataclass
 from sqlalchemy import Connection, case, func, select
 
 from aurum import db
-from aurum.finance import load_project_financials
+from aurum.finance import effective_rows, load_project_financials
 from aurum.rules import Decision
 
 
 @dataclass(frozen=True)
 class RowTrace:
+    row_id: int
     project_id: str
     reference: str | None
-    decision: str
+    import_decision: str
+    decision: str  # effective decision (after human review, if any)
     amount_cents: int | None
     currency: str | None
     counted_in_totals: bool
@@ -28,6 +30,7 @@ class RowTrace:
     row_number: int
     raw_cells: list[dict]
     issues: list[tuple[str, str, str, str]]  # (rule_code, severity, message, observed)
+    reviews: list[tuple[str, str, str, str]]  # (decision, reason, operator, reviewed_at)
 
     @property
     def excel_location(self) -> str:
@@ -35,18 +38,32 @@ class RowTrace:
 
 
 def trace_expense(conn: Connection, project_id: str, reference: str) -> list[RowTrace]:
-    """Every stored row with this reference, in every imported version of the project."""
-    r, f, b = db.expense_row.c, db.source_file.c, db.import_batch.c
-    active_file = (
-        select(db.project.c.active_file_id)
-        .where(db.project.c.project_id == project_id)
-        .scalar_subquery()
+    """Every stored row with this reference (letter case ignored), in every imported
+    version of the project."""
+    r, f = db.expense_row.c, db.source_file.c
+    return _traces(
+        conn,
+        (
+            f.project_id == project_id.strip().upper(),
+            func.lower(r.reference) == reference.strip().lower(),
+        ),
     )
+
+
+def trace_row(conn: Connection, row_id: int) -> list[RowTrace]:
+    """One stored row by its id, as listed by `aurum exceptions`."""
+    return _traces(conn, (db.expense_row.c.id == row_id,))
+
+
+def _traces(conn: Connection, conditions: tuple) -> list[RowTrace]:
+    rows = effective_rows()
+    r, f, b = db.expense_row.c, db.source_file.c, db.import_batch.c
     query = (
         select(
             r.id,
             r.reference,
-            r.decision,
+            r.decision.label("import_decision"),
+            rows.c.decision.label("effective"),
             r.amount_cents,
             r.currency,
             r.sheet_name,
@@ -59,44 +76,53 @@ def trace_expense(conn: Connection, project_id: str, reference: str) -> list[Row
             f.project_id,
             b.id.label("batch_id"),
             b.started_at,
-            (f.id == active_file).label("is_active"),
+            (f.id == db.project.c.active_file_id).label("is_active"),
         )
+        .join(rows, rows.c.id == r.id)
         .join(db.source_file, db.source_file.c.id == r.file_id)
         .join(db.import_batch, db.import_batch.c.id == f.batch_id)
-        .where(f.project_id == project_id, r.reference == reference)
+        .outerjoin(db.project, db.project.c.project_id == f.project_id)
+        .where(*conditions)
         .order_by(f.id, r.row_number)
     )
-    traces = []
-    for row in conn.execute(query):
-        issues = [
-            (i.rule_code, i.severity, i.message, i.observed)
-            for i in conn.execute(
-                select(db.row_issue)
-                .where(db.row_issue.c.expense_row_id == row.id)
-                .order_by(db.row_issue.c.id)
-            )
-        ]
-        traces.append(
-            RowTrace(
-                project_id=row.project_id,
-                reference=row.reference,
-                decision=row.decision,
-                amount_cents=row.amount_cents,
-                currency=row.currency,
-                counted_in_totals=bool(row.is_active) and row.decision == Decision.ACCEPTED.value,
-                batch_id=row.batch_id,
-                imported_at=row.started_at,
-                file_id=row.file_id,
-                file_name=row.file_name,
-                file_path=row.file_path,
-                sha256=row.sha256,
-                sheet_name=row.sheet_name,
-                row_number=row.row_number,
-                raw_cells=json.loads(row.raw_json),
-                issues=issues,
-            )
+    return [_row_trace(conn, row) for row in conn.execute(query)]
+
+
+def _row_trace(conn: Connection, row) -> RowTrace:
+    issue, review = db.row_issue.c, db.row_review.c
+    issues = [
+        (i.rule_code, i.severity, i.message, i.observed)
+        for i in conn.execute(
+            select(db.row_issue).where(issue.expense_row_id == row.id).order_by(issue.id)
         )
-    return traces
+    ]
+    reviews = [
+        (v.decision, v.reason, v.operator, v.reviewed_at)
+        for v in conn.execute(
+            select(db.row_review).where(review.expense_row_id == row.id).order_by(review.id)
+        )
+    ]
+    return RowTrace(
+        row_id=row.id,
+        project_id=row.project_id,
+        reference=row.reference,
+        import_decision=row.import_decision,
+        decision=row.effective,
+        amount_cents=row.amount_cents,
+        currency=row.currency,
+        counted_in_totals=bool(row.is_active) and row.effective == Decision.ACCEPTED.value,
+        batch_id=row.batch_id,
+        imported_at=row.started_at,
+        file_id=row.file_id,
+        file_name=row.file_name,
+        file_path=row.file_path,
+        sha256=row.sha256,
+        sheet_name=row.sheet_name,
+        row_number=row.row_number,
+        raw_cells=json.loads(row.raw_json),
+        issues=issues,
+        reviews=reviews,
+    )
 
 
 ROW_STORING_OUTCOMES = ("imported", "replacement")
@@ -116,7 +142,8 @@ class FileReconciliation:
     rejected: int
     duplicate: int
     empty: int
-    accepted_cents: int
+    accepted_cents: int  # accepted after human review (what the totals use)
+    reviewed: int  # rows decided by a human review
 
     @property
     def stores_rows(self) -> bool:
@@ -139,10 +166,11 @@ def reconcile_files(conn: Connection, batch_id: int | None = None) -> list[FileR
     """Per file: rows in the Excel sheet = rows stored = accepted + pending + rejected
     + duplicate + empty. The first figure comes from the reader, the others from the
     database, so a lost or extra row shows as MISMATCH."""
-    r, f = db.expense_row.c, db.source_file.c
+    rows = effective_rows()
+    r, f = rows.c, db.source_file.c
 
     def count_of(decision: Decision):
-        return func.sum(case((r.decision == decision.value, 1), else_=0))
+        return func.sum(case((r.import_decision == decision.value, 1), else_=0))
 
     query = (
         select(
@@ -161,9 +189,10 @@ def reconcile_files(conn: Connection, batch_id: int | None = None) -> list[FileR
             func.sum(case((r.decision == Decision.ACCEPTED.value, r.amount_cents), else_=0)).label(
                 "accepted_cents"
             ),
+            func.sum(r.reviewed).label("reviewed"),
         )
         .select_from(db.source_file)
-        .outerjoin(db.expense_row, r.file_id == f.id)
+        .outerjoin(rows, r.file_id == f.id)
         .outerjoin(db.project, db.project.c.project_id == f.project_id)
         .group_by(f.id)
         .order_by(f.id)
@@ -185,6 +214,7 @@ def reconcile_files(conn: Connection, batch_id: int | None = None) -> list[FileR
             duplicate=row.duplicate or 0,
             empty=row.empty or 0,
             accepted_cents=row.accepted_cents or 0,
+            reviewed=row.reviewed or 0,
         )
         for row in conn.execute(query)
     ]
@@ -232,3 +262,14 @@ def import_history(conn: Connection) -> list:
         .order_by(f.id)
     )
     return list(conn.execute(query))
+
+
+def active_version(conn: Connection, project_id: str):
+    """Metadata of the active file version of a project (None if not imported)."""
+    v, f = db.project_version.c, db.source_file.c
+    return conn.execute(
+        select(v.file_id, v.start_date, v.end_date, v.budget_cell, f.file_name, f.sha256)
+        .join(db.project, db.project.c.active_file_id == v.file_id)
+        .join(db.source_file, f.id == v.file_id)
+        .where(v.project_id == project_id)
+    ).first()

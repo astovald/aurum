@@ -53,6 +53,8 @@ class ProjectContext:
     currency: str
     start_date: date
     end_date: date
+    # comparison keys of the approved budget lines; None when the file has no Budget sheet
+    budget_line_keys: frozenset[str] | None = None
 
 
 @dataclass
@@ -118,6 +120,7 @@ def check_row(row: SourceRow, project: ProjectContext) -> CheckedRow:
     _check_amount(result)
     _check_currency(result, project)
     _check_period(result, project)
+    _check_budget_line(result, project)
     _check_supporting_information(result)
     result.decision = _decide(result.issues)
     return result
@@ -183,13 +186,27 @@ def _check_period(result: CheckedRow, project: ProjectContext) -> None:
         )
 
 
+def _check_budget_line(result: CheckedRow, project: ProjectContext) -> None:
+    """With a Budget sheet, every expense must be charged to an approved budget line."""
+    keys = project.budget_line_keys
+    if keys is None:
+        if not result.category:
+            result.add("CATEGORY_MISSING", Severity.INFO, "no expense category")
+        return
+    if comparison_key(result.category) not in keys:
+        result.add(
+            "UNKNOWN_BUDGET_LINE",
+            Severity.PENDING,
+            "category is not one of the approved budget lines",
+            result.category,
+        )
+
+
 def _check_supporting_information(result: CheckedRow) -> None:
     if not result.document_ref:
         result.add("DOCUMENT_MISSING", Severity.PENDING, "no supporting document reference")
     if not result.supplier:
         result.add("SUPPLIER_MISSING", Severity.PENDING, "no supplier")
-    if not result.category:
-        result.add("CATEGORY_MISSING", Severity.INFO, "no expense category")
     if result.source.hidden:
         result.add("ROW_HIDDEN", Severity.INFO, "row is hidden in Excel; it is still imported")
 
@@ -258,3 +275,49 @@ def _decide(issues: list[Issue]) -> Decision:
     if Severity.PENDING in severities:
         return Decision.PENDING
     return Decision.ACCEPTED
+
+
+# What each rule means for the totals, and what a reviewer should do about it.
+# Shown by `aurum exceptions`. Wording is deliberately neutral: an alert is not an accusation.
+RULE_GUIDANCE: dict[str, tuple[str, str]] = {
+    "REFERENCE_MISSING": ("not counted", "Add the expense reference in the source file."),
+    "DATE_INVALID": ("not counted", "Correct the date in the source file (date cell)."),
+    "AMOUNT_INVALID": ("not counted", "Correct the amount in the source file."),
+    "AMOUNT_ZERO": ("not counted", "Remove the row or enter the real amount."),
+    "CURRENCY_MISSING": ("not counted", "Enter the currency of the expense."),
+    "AMOUNT_NEGATIVE": (
+        "not counted until reviewed",
+        "Check whether it is a credit note; accept or reject with a reason.",
+    ),
+    "CURRENCY_MISMATCH": (
+        "not counted (isolated)",
+        "Ask for the amount in the project currency with its exchange rate.",
+    ),
+    "DATE_OUT_OF_PERIOD": (
+        "not counted until reviewed",
+        "Check eligibility dates; accept only if an extension applies.",
+    ),
+    "DOCUMENT_MISSING": (
+        "not counted until reviewed",
+        "Obtain the supporting document, then accept with its reference.",
+    ),
+    "SUPPLIER_MISSING": ("not counted until reviewed", "Identify the supplier."),
+    "UNKNOWN_BUDGET_LINE": (
+        "not counted until reviewed",
+        "Re-allocate to an approved budget line, or accept with a reason.",
+    ),
+    "REFERENCE_REUSED": (
+        "both rows not counted until reviewed",
+        "Find out which row is right; accept one and reject the other.",
+    ),
+    "DUPLICATE_EXACT": (
+        "copy not counted",
+        "No action needed unless it is a real second expense, which then needs its own reference.",
+    ),
+    "REFERENCE_ON_REJECTED_ROW": (
+        "counted (alert only)",
+        "Check whether this row corrects the rejected one.",
+    ),
+    "CATEGORY_MISSING": ("counted (alert only)", "Add the expense category."),
+    "ROW_HIDDEN": ("counted (alert only)", "Check why the row is hidden in Excel."),
+}

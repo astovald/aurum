@@ -19,10 +19,18 @@ from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
 from aurum.workbook_format import (
+    BUDGET_COLUMN_ALIASES,
+    BUDGET_COLUMNS,
+    BUDGET_SHEET,
+    EXPENSE_COLUMN_ALIASES,
     EXPENSE_COLUMNS,
     EXPENSES_SHEET,
+    HEADER_SEARCH_ROWS,
+    PROJECT_FIELD_ALIASES,
     PROJECT_FIELDS,
     PROJECT_SHEET,
+    canonical_name,
+    matching_sheet_names,
     normalize_header,
 )
 
@@ -46,14 +54,15 @@ class WorkbookError(ValueError):
 @dataclass(frozen=True)
 class SourceCell:
     column: str  # Excel column letter, e.g. "E"
-    header: str  # normalised header, "" when the column has no header
+    header: str  # canonical name ("amount"), "" when the header is not recognised
     value: object  # value as last calculated by Excel
     formula: str | None = None  # formula text, when the cell holds a formula
+    source_header: str = ""  # header text exactly as written in the workbook
 
 
 @dataclass(frozen=True)
 class SourceRow:
-    sheet: str
+    sheet: str  # sheet name as written in the workbook
     row_number: int  # Excel row number as shown in Excel (1-based)
     cells: tuple[SourceCell, ...]
     hidden: bool = False
@@ -72,12 +81,32 @@ class SourceRow:
         return all(_is_blank(c.value) and c.formula is None for c in self.cells)
 
 
+@dataclass(frozen=True)
+class HeaderRow:
+    """Where the header was found and how each column was understood."""
+
+    row_number: int
+    canonical: list[str]  # per column, "" when not recognised
+    original: list[str]  # per column, the text as written
+
+    def column_map(self) -> dict[str, dict[str, str]]:
+        """{'amount': {'column': 'E', 'header': 'Montant (EUR)'}, ...} for traceability."""
+        return {
+            name: {"column": get_column_letter(index + 1), "header": self.original[index]}
+            for index, name in enumerate(self.canonical)
+            if name
+        }
+
+
 @dataclass
 class ParsedWorkbook:
     project_values: dict[str, object]
-    project_cells: dict[str, str]  # field -> cell coordinate, e.g. "B10"
-    rows_in_sheet: int = 0  # data rows of the Expenses sheet, as Excel reports them
+    project_cells: dict[str, str]  # field -> "Sheet!B10"
+    expense_sheet: str = EXPENSES_SHEET
+    header: HeaderRow | None = None
+    rows_in_sheet: int = 0  # data rows below the header, as Excel reports them
     expense_rows: list[SourceRow] = field(default_factory=list)
+    budget_lines: list[SourceRow] | None = None  # None when there is no Budget sheet
 
 
 def check_file(file_name: str, data: bytes) -> None:
@@ -112,12 +141,16 @@ def read_workbook(file_name: str, data: bytes) -> ParsedWorkbook:
     values_book = _open(data, data_only=True)
     formulas_book = _open(data, data_only=False)
     try:
-        for sheet in (PROJECT_SHEET, EXPENSES_SHEET):
-            if sheet not in values_book.sheetnames:
-                raise WorkbookError("MISSING_SHEET", f"sheet '{sheet}' not found")
-        values, cells = _read_project_sheet(values_book[PROJECT_SHEET])
-        parsed = ParsedWorkbook(project_values=values, project_cells=cells)
-        _read_expense_sheet(values_book[EXPENSES_SHEET], formulas_book[EXPENSES_SHEET], parsed)
+        project_name = _sheet_name(values_book, PROJECT_SHEET, required=True)
+        expense_name = _sheet_name(values_book, EXPENSES_SHEET, required=True)
+        budget_name = _sheet_name(values_book, BUDGET_SHEET, required=False)
+        values, cells = _read_project_sheet(values_book[project_name])
+        parsed = ParsedWorkbook(
+            project_values=values, project_cells=cells, expense_sheet=expense_name
+        )
+        _read_expense_sheet(values_book[expense_name], formulas_book[expense_name], parsed)
+        if budget_name is not None:
+            parsed.budget_lines = _read_budget_sheet(values_book[budget_name])
         return parsed
     finally:
         values_book.close()
@@ -137,18 +170,26 @@ def _open(data: bytes, data_only: bool):
         raise WorkbookError("UNREADABLE_WORKBOOK", f"cannot open workbook: {exc}") from exc
 
 
+def _sheet_name(workbook, canonical: str, required: bool) -> str | None:
+    names = matching_sheet_names(workbook.sheetnames, canonical)
+    if len(names) > 1:
+        raise WorkbookError("AMBIGUOUS_SHEET", f"several sheets match '{canonical}': {names}")
+    if not names and required:
+        raise WorkbookError("MISSING_SHEET", f"no sheet named like '{canonical}'")
+    return names[0] if names else None
+
+
 def _read_project_sheet(sheet) -> tuple[dict[str, object], dict[str, str]]:
     values: dict[str, object] = {}
     cells: dict[str, str] = {}
-    for row_number, (key_cell, value_cell) in enumerate(
-        sheet.iter_rows(min_row=2, max_col=2), start=2
-    ):
-        key = normalize_header(key_cell.value)
-        if key in PROJECT_FIELDS:
-            if key in values:
-                raise WorkbookError("DUPLICATE_PROJECT_FIELD", f"field '{key}' appears twice")
-            values[key] = value_cell.value
-            cells[key] = f"B{row_number}"
+    for row_number, (key_cell, value_cell) in enumerate(sheet.iter_rows(max_col=2), start=1):
+        key = canonical_name(normalize_header(key_cell.value), PROJECT_FIELD_ALIASES)
+        if key is None:
+            continue
+        if key in values:
+            raise WorkbookError("DUPLICATE_PROJECT_FIELD", f"field '{key}' appears twice")
+        values[key] = value_cell.value
+        cells[key] = f"{sheet.title}!B{row_number}"
     missing = [name for name in PROJECT_FIELDS if _is_blank(values.get(name))]
     if missing:
         raise WorkbookError(
@@ -159,46 +200,88 @@ def _read_project_sheet(sheet) -> tuple[dict[str, object], dict[str, str]]:
 
 def _read_expense_sheet(values_sheet, formulas_sheet, parsed: ParsedWorkbook) -> None:
     width = values_sheet.max_column
-    parsed.rows_in_sheet = max(0, values_sheet.max_row - 1)
     if width > MAX_COLUMNS:
         raise WorkbookError("TOO_MANY_COLUMNS", f"more than {MAX_COLUMNS} columns")
-    if parsed.rows_in_sheet > MAX_EXPENSE_ROWS:
+    if values_sheet.max_row > MAX_EXPENSE_ROWS + HEADER_SEARCH_ROWS:
         raise WorkbookError("TOO_MANY_ROWS", f"more than {MAX_EXPENSE_ROWS} expense rows")
-    headers = _read_headers(values_sheet, width)
-
+    header = find_header(
+        values_sheet, width, EXPENSE_COLUMN_ALIASES, EXPENSE_COLUMNS, "MISSING_EXPENSE_COLUMN"
+    )
+    parsed.header = header
+    parsed.rows_in_sheet = max(0, values_sheet.max_row - header.row_number)
+    first = header.row_number + 1
     rows = zip(
-        values_sheet.iter_rows(min_row=2, max_col=width),
-        formulas_sheet.iter_rows(min_row=2, max_col=width),
+        values_sheet.iter_rows(min_row=first, max_col=width),
+        formulas_sheet.iter_rows(min_row=first, max_col=width),
         strict=True,
     )
-    for row_number, (value_cells, formula_cells) in enumerate(rows, start=2):
+    for row_number, (value_cells, formula_cells) in enumerate(rows, start=first):
         cells = tuple(
             SourceCell(
                 column=get_column_letter(index + 1),
-                header=headers[index],
+                header=header.canonical[index],
                 value=value_cell.value,
                 formula=_formula_text(formula_cell),
+                source_header=header.original[index],
             )
             for index, (value_cell, formula_cell) in enumerate(
                 zip(value_cells, formula_cells, strict=True)
             )
         )
         hidden = bool(values_sheet.row_dimensions[row_number].hidden)
-        parsed.expense_rows.append(SourceRow(EXPENSES_SHEET, row_number, cells, hidden))
+        parsed.expense_rows.append(SourceRow(values_sheet.title, row_number, cells, hidden))
 
 
-def _read_headers(sheet, width: int) -> list[str]:
-    header_row = next(sheet.iter_rows(min_row=1, max_row=1, max_col=width), ())
-    headers = [normalize_header(cell.value) for cell in header_row]
-    missing = [name for name in EXPENSE_COLUMNS if name not in headers]
-    if missing:
-        raise WorkbookError(
-            "MISSING_EXPENSE_COLUMN", f"missing expense column(s): {', '.join(missing)}"
+def _read_budget_sheet(sheet) -> list[SourceRow]:
+    width = min(sheet.max_column, MAX_COLUMNS)
+    header = find_header(
+        sheet, width, BUDGET_COLUMN_ALIASES, BUDGET_COLUMNS, "MISSING_BUDGET_COLUMN"
+    )
+    lines = []
+    for row_number, row in enumerate(
+        sheet.iter_rows(min_row=header.row_number + 1, max_col=width),
+        start=header.row_number + 1,
+    ):
+        cells = tuple(
+            SourceCell(
+                get_column_letter(i + 1),
+                header.canonical[i],
+                cell.value,
+                source_header=header.original[i],
+            )
+            for i, cell in enumerate(row)
         )
-    named = [h for h in headers if h]
-    if len(set(named)) != len(named):
-        raise WorkbookError("DUPLICATE_EXPENSE_COLUMN", "a column header appears twice")
-    return headers
+        source = SourceRow(sheet.title, row_number, cells)
+        if not source.is_empty():
+            lines.append(source)
+    return lines
+
+
+def find_header(sheet, width, aliases, required, missing_code: str) -> HeaderRow:
+    """First row (among the first HEADER_SEARCH_ROWS) holding every required column."""
+    best_missing: list[str] = list(required)
+    for row_number, row in enumerate(
+        sheet.iter_rows(min_row=1, max_row=HEADER_SEARCH_ROWS, max_col=width), start=1
+    ):
+        original = [as_text(cell.value) for cell in row]
+        canonical = [canonical_name(normalize_header(text), aliases) or "" for text in original]
+        recognised = [name for name in canonical if name]
+        if len(set(recognised)) != len(recognised):
+            duplicates = sorted({n for n in recognised if recognised.count(n) > 1})
+            raise WorkbookError(
+                "AMBIGUOUS_COLUMN",
+                f"row {row_number}: several columns mean {', '.join(duplicates)}",
+            )
+        missing = [name for name in required if name not in recognised]
+        if not missing:
+            return HeaderRow(row_number, canonical, original)
+        if len(missing) < len(best_missing):
+            best_missing = missing
+    raise WorkbookError(
+        missing_code,
+        f"no header row with all required columns in the first {HEADER_SEARCH_ROWS} rows; "
+        f"missing: {', '.join(best_missing)}",
+    )
 
 
 def _formula_text(cell) -> str | None:

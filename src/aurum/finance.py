@@ -1,7 +1,10 @@
 """Financial indicators. The single implementation shared by every view (CLI now, API later).
 
 Definitions (see docs/FINANCE.md):
-- retained expenses = sum of ACCEPTED rows of the project's active file version
+- retained expenses = sum of the rows whose *effective* decision is ACCEPTED, in the
+                      project's active file version. The effective decision is the
+                      latest human review of the row if there is one, otherwise the
+                      decision taken at import.
 - balance           = approved budget - retained expenses (negative when over budget)
 - utilization       = retained / budget, in %; not computable when the budget is 0
 - portfolio figures are computed on totals per currency, never by averaging
@@ -13,11 +16,11 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 
-from sqlalchemy import Connection, func, select
+from sqlalchemy import Connection, case, func, select
 
 from aurum import db
 from aurum.money import utilization_percent
-from aurum.rules import Decision
+from aurum.rules import Decision, comparison_key
 
 
 class BudgetStatus(StrEnum):
@@ -94,17 +97,48 @@ def summarize_portfolio(projects: list[ProjectFinancials]) -> list[PortfolioTota
     ]
 
 
+def effective_rows():
+    """Every expense row with its effective decision (subquery).
+
+    Columns: id, file_id, amount_cents, category, import_decision, decision (effective),
+    reviewed (1 when a human review decided).
+    """
+    review = db.row_review.c
+    latest = (
+        select(review.expense_row_id, func.max(review.id).label("review_id"))
+        .group_by(review.expense_row_id)
+        .subquery()
+    )
+    reviewed = (
+        select(review.expense_row_id, review.decision)
+        .join(latest, latest.c.review_id == review.id)
+        .subquery()
+    )
+    r = db.expense_row.c
+    return (
+        select(
+            r.id,
+            r.file_id,
+            r.amount_cents,
+            r.category,
+            r.decision.label("import_decision"),
+            func.coalesce(reviewed.c.decision, r.decision).label("decision"),
+            case((reviewed.c.decision.is_not(None), 1), else_=0).label("reviewed"),
+        )
+        .outerjoin(reviewed, reviewed.c.expense_row_id == r.id)
+        .subquery()
+    )
+
+
 def load_project_financials(conn: Connection) -> list[ProjectFinancials]:
     """One row per project (table `project`), joined to the metadata of its active
     version (exactly one `project_version` row). Expenses are aggregated per file
     *before* the join, so a budget can never be counted twice."""
+    rows = effective_rows()
     retained = (
-        select(
-            db.expense_row.c.file_id,
-            func.sum(db.expense_row.c.amount_cents).label("retained_cents"),
-        )
-        .where(db.expense_row.c.decision == Decision.ACCEPTED.value)
-        .group_by(db.expense_row.c.file_id)
+        select(rows.c.file_id, func.sum(rows.c.amount_cents).label("retained_cents"))
+        .where(rows.c.decision == Decision.ACCEPTED.value)
+        .group_by(rows.c.file_id)
         .subquery()
     )
     v = db.project_version.c
@@ -144,11 +178,65 @@ def load_project_financials(conn: Connection) -> list[ProjectFinancials]:
 
 
 def count_excluded_rows(conn: Connection) -> dict[str, int]:
-    """Rows of active files that are NOT in the totals, by decision."""
+    """Rows of active files that are NOT in the totals, by effective decision."""
+    rows = effective_rows()
     query = (
-        select(db.expense_row.c.decision, func.count())
-        .join(db.project, db.project.c.active_file_id == db.expense_row.c.file_id)
-        .where(db.expense_row.c.decision != Decision.ACCEPTED.value)
-        .group_by(db.expense_row.c.decision)
+        select(rows.c.decision, func.count())
+        .join(db.project, db.project.c.active_file_id == rows.c.file_id)
+        .where(rows.c.decision != Decision.ACCEPTED.value)
+        .group_by(rows.c.decision)
     )
     return {decision: count for decision, count in conn.execute(query)}
+
+
+@dataclass(frozen=True)
+class BudgetLineUsage:
+    line_code: str
+    label: str
+    budget_cents: int
+    retained_cents: int
+    budget_cell: str  # e.g. "Budget!C3"
+
+    @property
+    def balance_cents(self) -> int:
+        return self.budget_cents - self.retained_cents
+
+    @property
+    def utilization(self) -> Decimal | None:
+        return utilization_percent(self.retained_cents, self.budget_cents)
+
+
+def load_budget_line_usage(conn: Connection, project_id: str) -> list[BudgetLineUsage]:
+    """Budget lines of the active version with the accepted expenses charged to each.
+
+    Expenses are matched to a line by comparison key (case and spacing ignored), the same
+    key the import rules use. Empty when the project has no Budget sheet.
+    """
+    active = conn.execute(
+        select(db.project.c.active_file_id).where(db.project.c.project_id == project_id)
+    ).scalar()
+    if active is None:
+        return []
+    rows = effective_rows()
+    spent: dict[str, int] = defaultdict(int)
+    for category, amount in conn.execute(
+        select(rows.c.category, rows.c.amount_cents).where(
+            rows.c.file_id == active, rows.c.decision == Decision.ACCEPTED.value
+        )
+    ):
+        spent[comparison_key(category or "")] += amount
+    lines = conn.execute(
+        select(db.budget_line)
+        .where(db.budget_line.c.file_id == active)
+        .order_by(db.budget_line.c.row_number)
+    )
+    return [
+        BudgetLineUsage(
+            line_code=line.line_code,
+            label=line.label,
+            budget_cents=line.amount_cents,
+            retained_cents=spent.get(comparison_key(line.line_code), 0),
+            budget_cell=f"{line.sheet_name}!row {line.row_number}",
+        )
+        for line in lines
+    ]

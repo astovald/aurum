@@ -32,7 +32,8 @@ implementation.
 | Indicator | Definition |
 |---|---|
 | Approved budget | Value of `approved_budget` in the `Project` sheet of the **active** workbook version (`project_version` table). Whole project duration. Traced to its cell (e.g. `Project!B10`). Earlier versions keep their own budget. |
-| Retained expenses | Sum of the **accepted** expense rows of the project's **active** workbook version. |
+| Retained expenses | Sum of the expense rows of the project's **active** workbook version whose **effective decision** is `accepted`. The effective decision is the latest human review of the row if there is one (section 5), otherwise the decision taken at import. |
+| Budget line usage | With a `Budget` sheet: for each approved line, the accepted expenses charged to it (matched by line code, letter case ignored), its balance and utilization. Shown by `aurum project`. |
 | Balance | Approved budget - retained expenses. Negative when the project is over budget. |
 | Overrun | `max(0, -balance)`. Always displayed explicitly ("OVER BUDGET by 500.00 EUR"). |
 | Utilization rate | Retained / approved budget x 100, rounded half-up to 2 decimals. |
@@ -48,8 +49,9 @@ so a change of letter case can never create a second project.
 
 ## 4. Row decisions: what enters the totals
 
-Every row of the `Expenses` sheet receives exactly **one** decision. Only `accepted` rows
-are counted.
+Every row of the `Expenses` sheet receives exactly **one** decision at import. Only
+`accepted` rows are counted, unless a human review later decides otherwise for a
+`pending` row (section 5).
 
 | Decision | Counted? | Meaning |
 |---|---|---|
@@ -77,19 +79,55 @@ Each issue found on a row has a severity: **blocking** (the row is rejected), **
 | `REFERENCE_REUSED` | pending | Same reference (letter case ignored) used on another row with different values: **both** rows wait for review, because nothing tells which one is right. |
 | `DUPLICATE_EXACT` | info | Exact copy of an earlier row (same reference, date, supplier, category, amount, currency, document; letter case and spacing ignored): the copy is set to `duplicate`, the first occurrence keeps its own decision. |
 | `REFERENCE_ON_REJECTED_ROW` | info | Valid row whose reference also appears on a rejected row (a correction, or a second expense?). |
-| `CATEGORY_MISSING` | info | No category. The row can still be accepted. |
+| `UNKNOWN_BUDGET_LINE` | pending | The workbook has a `Budget` sheet and the expense category is empty or is not one of its line codes. |
+| `CATEGORY_MISSING` | info | No category, in a workbook without `Budget` sheet. The row can still be accepted. |
 | `ROW_HIDDEN` | info | Row hidden in Excel. It is imported like any other row, never ignored. |
 
 A flagged row is **a point to check, never evidence of fraud**.
 
 Every cell of the row is kept in the provenance, including values in columns without a
-header and the text of formulas.
+header and the text of formulas. `aurum exceptions` lists every issue with its effect on
+the totals and a proposed action (`rules.RULE_GUIDANCE`).
+
+### Budget lines
+
+A workbook may contain a `Budget` sheet (or `Lignes budgétaires`, `Budget lines`) with
+one approved line per row: code, label, amount. When it exists:
+
+- the line amounts must add up **exactly** to the approved budget, otherwise the file is
+  rejected (`BUDGET_LINES_MISMATCH`): nobody could tell which figure is right;
+- line codes must be present and unique (`INVALID_BUDGET_LINE`);
+- every expense must be charged to one of these codes (`UNKNOWN_BUDGET_LINE` otherwise).
+
+Each version keeps its own lines (`budget_line` table), traced to their row.
+
+### Project-level and cross-project exceptions
+
+Computed when asked, never stored, so they always reflect the current data:
+
+- **budget overrun**: retained expenses above the approved budget;
+- **same document retained in several projects**: same supplier, document reference and
+  amount accepted in two projects or more. It may be a legitimate split; it must be
+  documented.
+
+## 5. Human review of pending rows
+
+`aurum review ROW_ID --accept|--reject --reason "..."` records a decision on a `pending`
+row of an active file version.
+
+- Only `pending` rows can be reviewed. `rejected` and `duplicate` rows hold wrong or
+  repeated data: the fix belongs in the source file, followed by a re-import.
+- The reason is mandatory; the operator (`AURUM_OPERATOR`) and the time are recorded.
+- Reviews are appended to `row_review`. The imported decision is never modified. The
+  latest review wins; earlier ones stay visible in `aurum trace --row ID`.
+- Reviews belong to one file version. After a replacement, the rows of the new version
+  start again from their own import decision (known limit).
 
 Not yet implemented (milestone 2): unknown budget-line or category references against a
 reference list, column-name variants, cross-file duplicates, manual validation of pending
 rows (which will be logged like replacements).
 
-## 5. Files, versions and re-imports
+## 6. Files, versions and re-imports
 
 Every file processed gets one recorded outcome in `source_file`, with its SHA-256 hash:
 
@@ -118,9 +156,10 @@ Every file processed gets one recorded outcome in `source_file`, with its SHA-25
   computed on the exact bytes that are parsed. Macros are never executed (and
   macro-enabled files are refused).
 
-## 6. Reconciliation
+## 7. Reconciliation
 
-For each file that stores rows, `aurum reconcile` checks that
+For each file that stores rows, `aurum reconcile` checks that the import decisions
+balance:
 
 ```
 rows in the Excel sheet = rows stored = accepted + pending + rejected + duplicate + empty
@@ -130,12 +169,14 @@ The first figure is counted by the Excel reader at import time and saved with th
 the others are counted in the database afterwards. A lost or extra row therefore shows
 as `MISMATCH`.
 
+The accepted amount shown is the amount after human review, i.e. what the totals use.
+
 A second check compares, for each project, the retained expenses of the report
 (`finance.py`) with the accepted amount of its active file (reconciliation query). The two
 figures come from independent queries and must be equal. `aurum reconcile` exits with
 code 1 if any check fails.
 
-## 7. Reference case (milestone 1)
+## 8. Reference case (milestone 1)
 
 | Project | Budget | Rows in the workbook | Retained | Balance | Utilization |
 |---|---:|---|---:|---:|---:|
@@ -147,3 +188,22 @@ code 1 if any check fails.
 86.67% = 13,000 / 15,000, rounded half-up. An average of the project rates would give a
 different (and wrong) figure. These numbers are asserted by `tests/test_import_reference.py`
 and `tests/test_cli.py`.
+
+## 9. Workbook layouts (milestone 2)
+
+Teams do not all write the same workbook. AURUM recognises, from explicit lists in
+`src/aurum/workbook_format.py` (never by guessing from the content):
+
+- sheet names: `Project`/`Projet`/`Project info`, `Expenses`/`Dépenses`/`Expenditure`/
+  `Ledger`, `Budget`/`Lignes budgétaires`/`Budget lines`;
+- field and column names in English and French (e.g. `Montant (EUR)`, `Amount EUR`,
+  `N° pièce`, `Voucher`, `Fournisseur`, `Vendor`, `Justificatif`, `Receipt`);
+- a header row placed after up to 9 title rows; columns in any order; extra columns.
+
+Two columns or two sheets with the same meaning are refused (`AMBIGUOUS_COLUMN`,
+`AMBIGUOUS_SHEET`) rather than resolved arbitrarily. For each file, the header row and
+the map "field -> column letter and original header" are recorded (`aurum trace` shows
+both the original header and the field it was read as).
+
+Amount formats are **not** varied: `1.234,50` written as text is still rejected, because
+`1,234` could mean one thousand or one point two.

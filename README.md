@@ -8,7 +8,9 @@ projects. It turns a folder of project workbooks (one Excel file per project) in
 consolidated, verifiable view: budget, retained expenses, balance and utilization rate,
 with every figure traceable back to its Excel file, sheet and row.
 
-**Current state: milestone 1** - command line only. See [docs/PLAN.md](docs/PLAN.md) for
+**Current state: milestone 2** - command line; 30-workbook portfolio with known
+anomalies, human review trail, exceptions, comparison before replacement, 300-file
+measurement. See [docs/PLAN.md](docs/PLAN.md) for
 the roadmap and [docs/FINANCE.md](docs/FINANCE.md) for the financial rules.
 
 ## What milestone 1 demonstrates

@@ -7,7 +7,7 @@ Last update: 2026-12-17.
 | # | Milestone | State |
 |---|---|---|
 | 1 | Three synthetic workbooks -> SQLite -> balances -> CLI report -> traceability, with tests and README | **Done** (see "Milestone 1 evidence") |
-| 2 | 30 workbooks, column variants, import history, anomaly handling and review trail, reconciliation; then measure the import of 300 workbooks on a separate data set | Next |
+| 2 | 30 workbooks, column variants, import history, anomaly handling and review trail, reconciliation; then measure the import of 300 workbooks on a separate data set | **Done** (see "Milestone 2 evidence") |
 | 3 | FastAPI + Pydantic API, Streamlit dashboard (Overview, Projects, Import history, Exceptions, Reports), filters, drill-down to the Excel source, CSV exports for Power BI and an indicator dictionary | Planned |
 | 4 | Local assistant (Ollama, Qwen3 8B by default, configurable) with read-only, validated tools; reference questions EN/FR; accuracy measured on amounts and sources | Planned |
 | 5 | End-to-end tests, documentation, limits, 5-minute demo script, authentic screenshots | Planned |
@@ -26,6 +26,30 @@ Last update: 2026-12-17.
 - Tests: 92 pytest tests pass on Windows 10 (Python 3.13.18) and on Ubuntu under WSL
   (Python 3.12.3); Ruff lint and format clean.
 - Generated workbooks are byte-identical on Windows and Ubuntu (golden SHA-256 test).
+
+## Milestone 2 evidence
+
+- `aurum generate --profile portfolio`: 30 workbooks in 4 layouts (standard English,
+  French with title rows, alternative English, re-ordered columns), each with a Budget
+  sheet; 12 anomaly kinds injected 4 times each; one project in five left clean.
+- The generator writes a manifest of expected results, computed without the import
+  rules. Tests compare the import with it: budgets, retained expenses, row decisions and
+  every (Excel row, rule code) pair match exactly for the 30 projects.
+- New: budget lines (must add up to the approved budget), human review of pending rows
+  (`aurum review`), exceptions with effect and proposed action (`aurum exceptions`),
+  comparison before replacement (`aurum compare`), project sheet (`aurum project`),
+  documents charged to several projects, budget overruns.
+- Measurement on a separate set (`aurum generate --profile scale`, seed 20260303):
+  300 workbooks, 5,261 expense rows, 8.9 MB.
+
+  | Machine | Run 1 | Run 2 | Run 3 | Checks |
+  |---|---:|---:|---:|---|
+  | Windows 10, AMD Family 23 Model 113, 12 logical CPUs, Python 3.13.18, project on drive G: | 8.28 s | 7.53 s | 9.10 s | OK (300 imported, reconciliation and cross-check OK) |
+
+  Peak Python memory during one extra run with `tracemalloc` (which slows the run to
+  21.8 s): 15 MB. This covers Python allocations only, not the whole process.
+  These figures describe these synthetic files (about 17 rows each) on this machine
+  only; real workbooks with more rows, formatting or formulas will differ.
 
 ## Adversarial review of milestone 1
 
@@ -83,7 +107,7 @@ are stored as typed.
 - No period filter yet: budgets are for the whole project duration.
 - Performance not measured yet: no claim is made before the 300-file measurement.
 
-## Next step
+## Next step (written at the end of milestone 1)
 
 Milestone 2: generate 30 workbooks with column-name variants and the full list of
 injected anomalies (duplicates, out-of-period dates, invalid amounts, unexpected currency,
