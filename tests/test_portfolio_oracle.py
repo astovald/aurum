@@ -14,7 +14,7 @@ from sqlalchemy import select
 from aurum import db
 from aurum.db import create_db_engine
 from aurum.exceptions import list_documents_charged_twice, list_overruns
-from aurum.finance import load_project_financials, summarize_portfolio
+from aurum.finance import load_budget_line_usage, load_project_financials, summarize_portfolio
 from aurum.importer import import_paths
 from aurum.portfolio_generator import INJECTION_TEXT, LAYOUTS, generate_portfolio
 from aurum.provenance import check_report_against_files, reconcile_files
@@ -111,8 +111,23 @@ def test_overruns_and_shared_documents_are_reported(portfolio):
         overruns = {p.project_id for p in list_overruns(conn)}
         shared = list_documents_charged_twice(conn)
         assert all(c.ok for c in check_report_against_files(conn))
-    assert overruns == {p.project_id for p in manifest.projects if "overrun" in p.anomalies}
-    assert len(shared) == manifest.shared_documents
+    # expected from the figures the generator wrote, not from the anomaly labels
+    assert overruns == {
+        p.project_id for p in manifest.projects if p.retained_cents > p.budget_cents
+    }
+    assert {p.project_id for p in manifest.projects if "overrun" in p.anomalies} <= overruns
+    found = sorted((d.supplier, d.document_ref, d.amount_cents) for d in shared)
+    assert found == [tuple(x) for x in manifest.shared_documents] and found
+
+
+def test_budget_line_usage_matches_the_manifest(portfolio):
+    _, manifest, engine, _ = portfolio
+    with engine.connect() as conn:
+        for project in manifest.projects:
+            usage = load_budget_line_usage(conn, project.project_id)
+            assert {u.line_code: u.retained_cents for u in usage} == project.line_retained
+            assert {u.line_code: u.budget_cents for u in usage} == project.line_budget
+            assert sum(u.retained_cents for u in usage) == project.retained_cents
 
 
 def test_instruction_text_in_a_cell_is_stored_as_plain_data(portfolio):
@@ -143,7 +158,7 @@ def test_update_files_behave_as_announced(portfolio):
 
 
 # Golden digest of the 30 workbooks (openpyxl 3.1.5). Same value expected on every OS.
-PORTFOLIO_DIGEST = "43f2c8b01f1cb7b93f3807b51fe03162033e10092ffe0af96c6a65b461984797"
+PORTFOLIO_DIGEST = "cdcdb637fad1035cc2ef02bb5e729ade9508baa9383c4eaf9abc1bc3715e3f76"
 
 
 def test_portfolio_bytes_are_reproducible_on_every_os(tmp_path):

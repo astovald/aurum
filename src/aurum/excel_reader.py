@@ -39,6 +39,7 @@ MAX_FILE_BYTES = 20 * 1024 * 1024  # 20 MB on disk
 MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # protects against zip bombs
 MAX_EXPENSE_ROWS = 100_000  # with money.MAX_ABS_AMOUNT_CENTS, sums stay < 2**63
 MAX_COLUMNS = 50
+MAX_BUDGET_LINES = 500
 _ISO_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
@@ -107,6 +108,7 @@ class ParsedWorkbook:
     rows_in_sheet: int = 0  # data rows below the header, as Excel reports them
     expense_rows: list[SourceRow] = field(default_factory=list)
     budget_lines: list[SourceRow] | None = None  # None when there is no Budget sheet
+    ignored_sheets: list[str] = field(default_factory=list)  # sheets AURUM did not read
 
 
 def check_file(file_name: str, data: bytes) -> None:
@@ -144,10 +146,12 @@ def read_workbook(file_name: str, data: bytes) -> ParsedWorkbook:
         project_name = _sheet_name(values_book, PROJECT_SHEET, required=True)
         expense_name = _sheet_name(values_book, EXPENSES_SHEET, required=True)
         budget_name = _sheet_name(values_book, BUDGET_SHEET, required=False)
-        values, cells = _read_project_sheet(values_book[project_name])
+        values, cells = _read_project_sheet(values_book[project_name], formulas_book[project_name])
         parsed = ParsedWorkbook(
             project_values=values, project_cells=cells, expense_sheet=expense_name
         )
+        used = {project_name, expense_name, budget_name}
+        parsed.ignored_sheets = [n for n in values_book.sheetnames if n not in used]
         _read_expense_sheet(values_book[expense_name], formulas_book[expense_name], parsed)
         if budget_name is not None:
             parsed.budget_lines = _read_budget_sheet(values_book[budget_name])
@@ -179,7 +183,7 @@ def _sheet_name(workbook, canonical: str, required: bool) -> str | None:
     return names[0] if names else None
 
 
-def _read_project_sheet(sheet) -> tuple[dict[str, object], dict[str, str]]:
+def _read_project_sheet(sheet, formulas_sheet) -> tuple[dict[str, object], dict[str, str]]:
     values: dict[str, object] = {}
     cells: dict[str, str] = {}
     for row_number, (key_cell, value_cell) in enumerate(sheet.iter_rows(max_col=2), start=1):
@@ -188,6 +192,13 @@ def _read_project_sheet(sheet) -> tuple[dict[str, object], dict[str, str]]:
             continue
         if key in values:
             raise WorkbookError("DUPLICATE_PROJECT_FIELD", f"field '{key}' appears twice")
+        formula = _formula_text(formulas_sheet.cell(row=row_number, column=2))
+        if value_cell.value is None and formula:
+            raise WorkbookError(
+                "UNCALCULATED_FORMULA",
+                f"{sheet.title}!B{row_number} ({key}) is a formula without a calculated "
+                f"value ({formula}): open and save the file in Excel",
+            )
         values[key] = value_cell.value
         cells[key] = f"{sheet.title}!B{row_number}"
     missing = [name for name in PROJECT_FIELDS if _is_blank(values.get(name))]
@@ -254,6 +265,8 @@ def _read_budget_sheet(sheet) -> list[SourceRow]:
         source = SourceRow(sheet.title, row_number, cells)
         if not source.is_empty():
             lines.append(source)
+        if len(lines) > MAX_BUDGET_LINES:
+            raise WorkbookError("TOO_MANY_ROWS", f"more than {MAX_BUDGET_LINES} budget lines")
     return lines
 
 

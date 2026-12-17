@@ -64,7 +64,10 @@ def _one_run(engine, folder: Path, memory: bool) -> BenchmarkRun:
         checks_ok = all(r.check != "MISMATCH" for r in reconcile_files(conn)) and all(
             c.ok for c in check_report_against_files(conn)
         )
-    return BenchmarkRun(len(result.files), rows, seconds, peak, outcomes, checks_ok)
+    all_imported = outcomes.get("imported", 0) == len(result.files)
+    return BenchmarkRun(
+        len(result.files), rows, seconds, peak, outcomes, checks_ok and all_imported
+    )
 
 
 def environment() -> dict[str, str]:

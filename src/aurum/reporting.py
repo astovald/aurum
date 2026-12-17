@@ -1,4 +1,9 @@
-"""Plain-text rendering for the command line. ASCII only, so any Windows console works.
+"""Plain-text rendering for the command line.
+
+AURUM's own wording is ASCII. Text copied from workbooks (sheet names, headers, labels)
+is printed as it is, after removing control characters: accented names display correctly
+in a UTF-8 terminal; when output is redirected, characters the target encoding cannot hold
+are replaced, never silently changed into something else.
 
 Rendering never computes figures: it only formats what finance.py and provenance.py return.
 Text coming from workbooks is untrusted: invisible and control characters are replaced
@@ -11,7 +16,7 @@ from collections import Counter
 from aurum import SYNTHETIC_DATA_NOTICE
 from aurum.benchmark import BenchmarkRun
 from aurum.compare import Comparison
-from aurum.exceptions import RowException, SharedDocument
+from aurum.exceptions import LineOverrun, RowException, SharedDocument
 from aurum.finance import BudgetLineUsage, BudgetStatus, PortfolioTotals, ProjectFinancials
 from aurum.importer import BatchResult
 from aurum.money import format_amount, format_money, format_percent
@@ -136,7 +141,8 @@ def render_import(result: BatchResult) -> str:
 def render_reconciliation(items: list[FileReconciliation]) -> str:
     out = [
         "Reconciliation by file: rows in Excel sheet = rows stored = accepted + pending"
-        " + rejected + duplicate + empty"
+        " + rejected + duplicate + empty (decisions at import)",
+        "Review columns: pending rows later accepted (+) or rejected (-) by a person.",
     ]
     rows = [
         [
@@ -152,6 +158,7 @@ def render_reconciliation(items: list[FileReconciliation]) -> str:
             str(i.rejected),
             str(i.duplicate),
             str(i.empty),
+            f"+{i.reviewed_accepted}/-{i.reviewed_rejected}",
             format_amount(i.accepted_cents),
             i.check,
         ]
@@ -170,12 +177,14 @@ def render_reconciliation(items: list[FileReconciliation]) -> str:
         "Rej.",
         "Dup.",
         "Empty",
-        "Accepted amt",
+        "Review",
+        "Counted amount",
         "Check",
     ]
-    out += _table(headers, rows, right={0, 5, 6, 7, 8, 9, 10, 11, 12})
+    out += _table(headers, rows, right={0, 5, 6, 7, 8, 9, 10, 11, 12, 13})
     out.append(
-        "Only accepted rows of active files feed the totals. "
+        "Counted amount = accepted rows after review, in the project currency, of active "
+        "files: what the totals use. "
         "'unchanged'/'conflict'/'rejected' files store no rows (check '-')."
     )
     return "\n".join(out)
@@ -187,11 +196,19 @@ def render_totals_check(checks: list[TotalsCheck]) -> str:
         return "Report vs files: no project."
     failed = [c for c in checks if not c.ok]
     if not failed:
-        return f"Report vs files: OK for all {len(checks)} projects (retained = accepted amount)."
+        return (
+            f"Report vs files: OK for all {len(checks)} projects (retained expenses equal an "
+            "independent recomputation from the raw rows and reviews)."
+        )
     lines = [f"Report vs files: MISMATCH for {len(failed)} project(s):"]
     lines += [
         f"  {clean(c.project_id)}: report {format_amount(c.report_cents)}"
-        f" vs file {format_amount(c.file_cents)}"
+        f" vs independent recomputation {format_amount(c.file_cents)}"
+        + (
+            f"; {c.foreign_currency_rows} accepted row(s) in another currency"
+            if c.foreign_currency_rows
+            else ""
+        )
         for c in failed
     ]
     return "\n".join(lines)
@@ -264,7 +281,10 @@ def render_history(rows: list) -> str:
 
 
 def render_exceptions(
-    rows: list[RowException], overruns: list[ProjectFinancials], shared: list[SharedDocument]
+    rows: list[RowException],
+    overruns: list[ProjectFinancials],
+    shared: list[SharedDocument],
+    line_overruns: list[LineOverrun] | None = None,
 ) -> str:
     out = [
         "AURUM - Exceptions (active file versions)",
@@ -310,7 +330,15 @@ def render_exceptions(
         "Check the eligibility of the latest expenses or a budget amendment."
         for p in overruns
     ]
-    out += ["", f"Same document retained in several projects: {len(shared)}"]
+    line_overruns = line_overruns or []
+    out += ["", f"Budget lines over their approved amount: {len(line_overruns)}"]
+    out += [
+        f"  {clean(x.project_id)} / {clean(x.line_code)}: retained "
+        f"{format_amount(x.retained_cents)} for {format_amount(x.budget_cents)} "
+        f"(over by {format_amount(x.overrun_cents)}, {clean(x.source)})"
+        for x in line_overruns
+    ]
+    out += ["", f"Same document counted on several rows: {len(shared)}"]
     for doc in shared:
         where = ", ".join(f"{clean(p)} row #{rid} (Excel row {n})" for p, rid, n in doc.occurrences)
         out.append(
@@ -339,10 +367,22 @@ def render_comparison(result: Comparison) -> str:
         f"  Project  : {clean(result.project_id)}",
         f"  Budget   : {format_amount(result.budget_before)} -> "
         f"{format_amount(result.budget_after)}",
-        f"  Retained : {format_amount(result.retained_before)} -> "
-        f"{format_amount(result.retained_after)} (new version, before any review)",
-        f"  Rows     : {len(result.changes)} change(s)",
+        f"  Retained : {format_amount(result.retained_before)} (active version, after reviews)"
+        f" -> {format_amount(result.retained_after)} (new version, before any review)",
     ]
+    if result.reviews_dropped:
+        out.append(
+            f"  Reviews  : {result.reviews_dropped} human review(s) of the active version "
+            "would no longer apply after a replacement"
+        )
+    for change in result.project_changes:
+        out.append(f"  Project field changed: {clean(change)}")
+    for change in result.budget_line_changes:
+        out.append(f"  Budget {clean(change)}")
+    out.append(
+        f"  Rows     : {len(result.changes)} change(s) "
+        "(matched by reference and occurrence; rows without reference by content)"
+    )
     for change in result.changes:
         details = "; ".join(clean(d) for d in change.details)
         out.append(

@@ -32,8 +32,8 @@ implementation.
 | Indicator | Definition |
 |---|---|
 | Approved budget | Value of `approved_budget` in the `Project` sheet of the **active** workbook version (`project_version` table). Whole project duration. Traced to its cell (e.g. `Project!B10`). Earlier versions keep their own budget. |
-| Retained expenses | Sum of the expense rows of the project's **active** workbook version whose **effective decision** is `accepted`. The effective decision is the latest human review of the row if there is one (section 5), otherwise the decision taken at import. |
-| Budget line usage | With a `Budget` sheet: for each approved line, the accepted expenses charged to it (matched by line code, letter case ignored), its balance and utilization. Shown by `aurum project`. |
+| Retained expenses | Sum of the expense rows of the project's **active** workbook version whose **effective decision** is `accepted` **and whose currency is the project currency**. The effective decision is the latest human review of the row if there is one (section 5), otherwise the decision taken at import. |
+| Budget line usage | With a `Budget` sheet: for each approved line, the accepted expenses charged to it (matched by line code, letter case ignored), its balance and utilization. Expenses accepted by review on no approved line appear on a separate "(unallocated)" line, so the lines always add up to the project's retained expenses. Shown by `aurum project`. |
 | Balance | Approved budget - retained expenses. Negative when the project is over budget. |
 | Overrun | `max(0, -balance)`. Always displayed explicitly ("OVER BUDGET by 500.00 EUR"). |
 | Utilization rate | Retained / approved budget x 100, rounded half-up to 2 decimals. |
@@ -71,10 +71,11 @@ Each issue found on a row has a severity: **blocking** (the row is rejected), **
 | `AMOUNT_INVALID` | blocking | Amount is not a plain number, has more than 2 decimals, exceeds the limit, or is a formula that Excel never calculated. |
 | `AMOUNT_ZERO` | blocking | Amount is zero. |
 | `CURRENCY_MISSING` | blocking | No currency. |
+| `TOTAL_ROW` | blocking | A "Total" / "Sous-total" row inside the expense table: recognised, never counted as an expense. |
 | `AMOUNT_NEGATIVE` | pending | Negative amount (credit note?) - needs review. |
 | `CURRENCY_MISMATCH` | pending | Currency different from the project currency (only EUR projects exist for now): isolated, never added to totals. |
 | `DATE_OUT_OF_PERIOD` | pending | Date outside the project start/end dates. |
-| `DOCUMENT_MISSING` | pending | No supporting document reference: not eligible until justified. |
+| `DOCUMENT_MISSING` | pending | No supporting document reference, or a placeholder instead of one (`N/A`, `-`, `TBC`, `néant`...): not eligible until justified. |
 | `SUPPLIER_MISSING` | pending | No supplier. |
 | `REFERENCE_REUSED` | pending | Same reference (letter case ignored) used on another row with different values: **both** rows wait for review, because nothing tells which one is right. |
 | `DUPLICATE_EXACT` | info | Exact copy of an earlier row (same reference, date, supplier, category, amount, currency, document; letter case and spacing ignored): the copy is set to `duplicate`, the first occurrence keeps its own decision. |
@@ -106,9 +107,14 @@ Each version keeps its own lines (`budget_line` table), traced to their row.
 Computed when asked, never stored, so they always reflect the current data:
 
 - **budget overrun**: retained expenses above the approved budget;
-- **same document retained in several projects**: same supplier, document reference and
-  amount accepted in two projects or more. It may be a legitimate split; it must be
-  documented.
+- **same document counted on several rows**: same supplier, document reference and amount
+  counted in two projects, or twice in one project under different references. It may be
+  a legitimate split; it must be documented;
+- **budget line over its approved amount**.
+
+A `Budget` sheet may end with a "Total" row: it is not a line, but its amount must equal
+the sum of the lines (otherwise `BUDGET_LINES_MISMATCH`). Sheets AURUM does not read are
+named in the import message, so a misnamed Budget sheet cannot go unnoticed.
 
 ## 5. Human review of pending rows
 
@@ -117,15 +123,18 @@ row of an active file version.
 
 - Only `pending` rows can be reviewed. `rejected` and `duplicate` rows hold wrong or
   repeated data: the fix belongs in the source file, followed by a re-import.
-- The reason is mandatory; the operator (`AURUM_OPERATOR`) and the time are recorded.
+- A row in another currency than the project's can be rejected but never accepted:
+  currencies are never added. Even a review written outside AURUM would not make it count,
+  because totals only take rows in the project currency.
+- The reason is mandatory (at least 3 visible characters; invisible and control
+  characters are removed); the operator (`AURUM_OPERATOR`) and the time are recorded.
 - Reviews are appended to `row_review`. The imported decision is never modified. The
   latest review wins; earlier ones stay visible in `aurum trace --row ID`.
 - Reviews belong to one file version. After a replacement, the rows of the new version
   start again from their own import decision (known limit).
 
-Not yet implemented (milestone 2): unknown budget-line or category references against a
-reference list, column-name variants, cross-file duplicates, manual validation of pending
-rows (which will be logged like replacements).
+Not yet implemented: cross-file duplicates with different amounts (split invoices are
+only listed when the amounts are equal), FX conversion, rules configurable per donor.
 
 ## 6. Files, versions and re-imports
 
@@ -172,9 +181,11 @@ as `MISMATCH`.
 The accepted amount shown is the amount after human review, i.e. what the totals use.
 
 A second check compares, for each project, the retained expenses of the report
-(`finance.py`) with the accepted amount of its active file (reconciliation query). The two
-figures come from independent queries and must be equal. `aurum reconcile` exits with
-code 1 if any check fails.
+(`finance.py`, SQL) with an **independent recomputation** in plain Python from the raw
+tables (expense rows, reviews, active versions): latest review wins, accepted rows in the
+project currency count. No `finance.py` query is reused, so a mistake in the report query
+cannot hide itself. It also reports accepted rows in another currency. `aurum reconcile`
+exits with code 1 if any check fails.
 
 ## 8. Reference case (milestone 1)
 

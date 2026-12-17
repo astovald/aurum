@@ -1,4 +1,5 @@
 from aurum.cli import main
+from aurum.db import create_db_engine
 
 
 def run(capsys, *args) -> tuple[int, str]:
@@ -33,5 +34,23 @@ def test_replace_without_reason_is_refused(tmp_path, capsys):
 
 
 def test_report_on_empty_database_explains_next_step(tmp_path, capsys):
+    create_db_engine(tmp_path / "empty.sqlite").dispose()
     code, out = run(capsys, "--db", str(tmp_path / "empty.sqlite"), "report")
     assert code == 0 and "No project imported yet" in out
+
+
+def test_mistyped_database_path_is_refused_not_created(tmp_path, capsys):
+    missing = tmp_path / "typo.sqlite"
+    assert main(["--db", str(missing), "report"]) == 2
+    assert "no database at" in capsys.readouterr().err and not missing.exists()
+
+
+def test_import_exit_code_signals_rejected_files(tmp_path, capsys):
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "broken.xlsx").write_bytes(b"not a workbook")
+    assert main(["--db", str(tmp_path / "x.sqlite"), "import", str(tmp_path / "in")]) == 1
+
+
+def test_generate_rejects_meaningless_counts(tmp_path, capsys):
+    assert main(["generate", "--profile", "scale", "--count", "0", "--out", str(tmp_path)]) == 2
+    assert main(["generate", "--count", "5", "--out", str(tmp_path)]) == 2

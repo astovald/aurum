@@ -127,12 +127,21 @@ class Overrun(Model):
     overrun: Decimal
 
 
+class LineOverrun(Model):
+    project_id: str
+    line_code: str
+    budget: Decimal
+    retained: Decimal
+    overrun: Decimal
+    source: str
+
+
 class SharedDocument(Model):
     supplier: str
     document_ref: str
     amount: Decimal
     currency: str
-    occurrences: list[str]  # "PROJECT row #ID (Excel row N)"
+    occurrences: list[str]  # "PROJECT row #ID (Excel row N)", two or more
 
 
 class ExceptionReport(Model):
@@ -140,6 +149,7 @@ class ExceptionReport(Model):
     row_issues: list[ExceptionItem]
     overruns: list[Overrun]
     shared_documents: list[SharedDocument]
+    line_overruns: list[LineOverrun] = []
 
 
 class ImportedFile(Model):

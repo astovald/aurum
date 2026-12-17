@@ -12,7 +12,12 @@ from aurum.benchmark import environment, run_benchmark
 from aurum.compare import compare_with_active
 from aurum.config import load_settings
 from aurum.db import create_db_engine
-from aurum.exceptions import list_documents_charged_twice, list_overruns, list_row_exceptions
+from aurum.exceptions import (
+    list_documents_charged_twice,
+    list_line_overruns,
+    list_overruns,
+    list_row_exceptions,
+)
 from aurum.exports import export_all
 from aurum.finance import (
     count_excluded_rows,
@@ -190,6 +195,11 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_dashboard(args)
     if args.command == "assistant-eval":
         return cmd_assistant_eval(args)
+    if args.command != "import" and not args.db.exists():
+        return error(
+            f"no database at {args.db}. Check --db / AURUM_DB_PATH, or run "
+            "'aurum import <folder>' first."
+        )
     engine = create_db_engine(args.db)
     try:
         return COMMANDS[args.command](args, engine, load_settings().operator)
@@ -206,6 +216,8 @@ def cmd_generate(args) -> int:
     folder, count, seed = PROFILES[args.profile]
     out = args.out or Path(folder)
     seed = args.seed if args.seed is not None else seed
+    if args.count is not None and (args.profile == "reference" or args.count < 1):
+        return error("--count needs the portfolio or scale profile and a positive number")
     try:
         if args.profile == "reference":
             for path in generate_reference_workbooks(out, seed, overwrite=args.force):
@@ -239,7 +251,15 @@ def cmd_import(args, engine, operator: str) -> int:
     missing = [p for p in args.paths if not p.exists()]
     if missing:
         return error(f"not found: {', '.join(map(str, missing))}")
-    print(reporting.render_import(import_paths(engine, args.paths, operator, replacement)))
+    result = import_paths(engine, args.paths, operator, replacement)
+    print(reporting.render_import(result))
+    attention = [f for f in result.files if f.outcome.value in ("rejected", "conflict")]
+    if attention:
+        print(
+            f"{len(attention)} file(s) rejected or in conflict: nothing was taken from them. "
+            "Exit code 1."
+        )
+        return 1
     return 0
 
 
@@ -278,7 +298,8 @@ def cmd_exceptions(args, engine, _operator) -> int:
         rows = list_row_exceptions(conn, scope.project_id, args.severity, scope)
         overruns = list_overruns(conn, scope)
         shared = list_documents_charged_twice(conn, scope)
-    print(reporting.render_exceptions(rows, overruns, shared))
+        lines = list_line_overruns(conn, scope)
+    print(reporting.render_exceptions(rows, overruns, shared, lines))
     return 0
 
 
@@ -290,7 +311,8 @@ def cmd_review(args, engine, operator: str) -> int:
         return error(str(exc))
     print(
         f"Review #{result.review_id}: row #{result.row_id} {result.decision.value} "
-        f"by {operator}. The totals now use this decision; the import decision is kept."
+        f"by {reporting.clean(operator)}. The totals now use this decision; the import "
+        "decision is kept."
     )
     return 0
 
@@ -299,13 +321,17 @@ def cmd_compare(args, engine, _operator) -> int:
     if not args.path.is_file():
         return error(f"not a file: {args.path}")
     with engine.connect() as conn:
-        print(reporting.render_comparison(compare_with_active(conn, args.path)))
-    return 0
+        result = compare_with_active(conn, args.path)
+    print(reporting.render_comparison(result))
+    return 2 if result.status == "error" else 0
 
 
 def cmd_reconcile(args, engine, _operator) -> int:
     with engine.connect() as conn:
-        batch = None if args.all else (args.batch or latest_batch_id(conn))
+        latest = latest_batch_id(conn)
+        if args.batch is not None and not 1 <= args.batch <= (latest or 0):
+            return error(f"no import batch #{args.batch} (batches: 1 to {latest or 0})")
+        batch = None if args.all else (args.batch or latest)
         items = reconcile_files(conn, batch)
         checks = check_report_against_files(conn)
     print(reporting.render_reconciliation(items))

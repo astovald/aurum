@@ -108,6 +108,15 @@ def check_rows(rows: list[SourceRow], project: ProjectContext) -> list[CheckedRo
 def check_row(row: SourceRow, project: ProjectContext) -> CheckedRow:
     if row.is_empty():
         return CheckedRow(source=row, decision=Decision.EMPTY)
+    if _looks_like_total(row):
+        total = CheckedRow(source=row, decision=Decision.REJECTED)
+        total.add(
+            "TOTAL_ROW",
+            Severity.BLOCKING,
+            "totals or subtotal row inside the expense table; it is not an expense",
+            _first_text(row),
+        )
+        return total
     result = CheckedRow(source=row, decision=Decision.ACCEPTED)
     result.reference = as_text(row.value("reference"))
     result.supplier = as_text(row.value("supplier"))
@@ -124,6 +133,19 @@ def check_row(row: SourceRow, project: ProjectContext) -> CheckedRow:
     _check_supporting_information(result)
     result.decision = _decide(result.issues)
     return result
+
+
+def _first_text(row: SourceRow) -> str:
+    return next((as_text(c.value) for c in row.cells if as_text(c.value)), "")
+
+
+def _looks_like_total(row: SourceRow) -> bool:
+    """'Total', 'Sous-total'... written in the first filled text cell of the row."""
+    first = comparison_key(_first_text(row))
+    return any(
+        first == label or first.startswith(label + " ") or first.startswith(label + ":")
+        for label in TOTAL_LABELS
+    )
 
 
 def _check_required_fields(result: CheckedRow) -> None:
@@ -202,8 +224,43 @@ def _check_budget_line(result: CheckedRow, project: ProjectContext) -> None:
         )
 
 
+PLACEHOLDER_DOCUMENTS = frozenset(
+    {
+        "n/a",
+        "na",
+        "n.a.",
+        "-",
+        "--",
+        "?",
+        "x",
+        "0",
+        "none",
+        "nil",
+        "tbc",
+        "tbd",
+        "pending",
+        "missing",
+        "to come",
+        "aucun",
+        "néant",
+        "neant",
+        "à venir",
+        "a venir",
+        "manquant",
+    }
+)
+TOTAL_LABELS = ("total", "subtotal", "sub-total", "sous-total", "sous total", "grand total")
+
+
 def _check_supporting_information(result: CheckedRow) -> None:
-    if not result.document_ref:
+    if comparison_key(result.document_ref) in PLACEHOLDER_DOCUMENTS:
+        result.add(
+            "DOCUMENT_MISSING",
+            Severity.PENDING,
+            "placeholder instead of a supporting document reference",
+            result.document_ref,
+        )
+    elif not result.document_ref:
         result.add("DOCUMENT_MISSING", Severity.PENDING, "no supporting document reference")
     if not result.supplier:
         result.add("SUPPLIER_MISSING", Severity.PENDING, "no supplier")
@@ -319,5 +376,10 @@ RULE_GUIDANCE: dict[str, tuple[str, str]] = {
         "Check whether this row corrects the rejected one.",
     ),
     "CATEGORY_MISSING": ("counted (alert only)", "Add the expense category."),
+    "TOTAL_ROW": (
+        "not counted",
+        "No action: totals rows are recognised and never counted. "
+        "Keeping totals outside the expense table avoids this alert.",
+    ),
     "ROW_HIDDEN": ("counted (alert only)", "Check why the row is hidden in Excel."),
 }

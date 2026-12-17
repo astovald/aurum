@@ -3,7 +3,8 @@
 Three kinds:
 - row issues stored at import (one entry per issue, active file versions only);
 - budget overruns, computed from finance.py (never stored, always current);
-- the same supporting document charged to several projects (computed across files).
+- the same supporting document counted on several rows (computed across files);
+- budget lines over their approved amount.
 
 An exception is a point to check, never evidence of fraud.
 """
@@ -15,13 +16,15 @@ from sqlalchemy import Connection, and_, or_, select
 
 from aurum import db
 from aurum.finance import (
+    UNALLOCATED,
     ProjectFinancials,
     effective_rows,
+    load_budget_line_usage,
     load_project_financials,
     period_conditions,
     project_conditions,
 )
-from aurum.rules import RULE_GUIDANCE, Decision, comparison_key
+from aurum.rules import RULE_GUIDANCE, comparison_key
 from aurum.scope import ALL, Scope
 
 
@@ -125,7 +128,8 @@ def list_overruns(conn: Connection, scope: Scope = ALL) -> list[ProjectFinancial
 
 @dataclass(frozen=True)
 class SharedDocument:
-    """The same document, supplier and amount, retained in more than one project."""
+    """The same document, supplier and amount, counted on more than one row: in two
+    projects, or twice in one project under different references."""
 
     supplier: str
     document_ref: str
@@ -146,7 +150,7 @@ def list_documents_charged_twice(conn: Connection, scope: Scope = ALL) -> list[S
         .join(db.project, db.project.c.active_file_id == f.id)
         .join(db.project_version, db.project_version.c.file_id == f.id)
         .where(
-            rows.c.decision == Decision.ACCEPTED.value,
+            rows.c.counted == 1,
             r.document_ref.is_not(None),
             *project_conditions(scope),
             *period_conditions(rows, scope),
@@ -166,5 +170,36 @@ def list_documents_charged_twice(conn: Connection, scope: Scope = ALL) -> list[S
     return [
         SharedDocument(first_seen[key][0], first_seen[key][1], key[2], key[3], sorted(items))
         for key, items in sorted(groups.items(), key=lambda kv: kv[1])
-        if len({project for project, _, _ in items}) > 1
+        if len(items) > 1
     ]
+
+
+@dataclass(frozen=True)
+class LineOverrun:
+    project_id: str
+    line_code: str
+    budget_cents: int
+    retained_cents: int
+    source: str
+
+    @property
+    def overrun_cents(self) -> int:
+        return self.retained_cents - self.budget_cents
+
+
+def list_line_overruns(conn: Connection, scope: Scope = ALL) -> list[LineOverrun]:
+    """Approved budget lines whose counted expenses exceed the line amount."""
+    result = []
+    for project in load_project_financials(conn, scope):
+        for line in load_budget_line_usage(conn, project.project_id, scope):
+            if line.line_code != UNALLOCATED and line.retained_cents > line.budget_cents:
+                result.append(
+                    LineOverrun(
+                        project.project_id,
+                        line.line_code,
+                        line.budget_cents,
+                        line.retained_cents,
+                        line.budget_cell,
+                    )
+                )
+    return result

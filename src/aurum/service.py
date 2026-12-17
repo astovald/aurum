@@ -11,7 +11,12 @@ from decimal import Decimal
 from sqlalchemy import Connection, func, select
 
 from aurum import db
-from aurum.exceptions import list_documents_charged_twice, list_overruns, list_row_exceptions
+from aurum.exceptions import (
+    list_documents_charged_twice,
+    list_line_overruns,
+    list_overruns,
+    list_row_exceptions,
+)
 from aurum.finance import (
     ProjectFinancials,
     count_excluded_rows,
@@ -24,7 +29,6 @@ from aurum.finance import (
 )
 from aurum.money import cents_to_decimal
 from aurum.provenance import active_version, import_history, trace_row
-from aurum.rules import Decision
 from aurum.schemas import (
     BudgetLine,
     ExceptionItem,
@@ -32,6 +36,7 @@ from aurum.schemas import (
     Expense,
     FilterOptions,
     ImportedFile,
+    LineOverrun,
     Overrun,
     PortfolioSummary,
     ProjectDetail,
@@ -171,6 +176,7 @@ def expenses(
             r.document_ref,
             rows.c.import_decision,
             rows.c.decision,
+            rows.c.counted,
             f.id.label("file_id"),
             f.file_name,
             r.sheet_name,
@@ -202,7 +208,7 @@ def expenses(
             document_ref=x.document_ref,
             import_decision=x.import_decision,
             decision=x.decision,
-            counted_in_totals=x.decision == Decision.ACCEPTED.value,
+            counted_in_totals=x.counted == 1,
             file_id=x.file_id,
             file_name=x.file_name,
             sheet_name=x.sheet_name,
@@ -254,8 +260,23 @@ def exception_report(
         )
         for d in list_documents_charged_twice(conn, scope)
     ]
+    lines = [
+        LineOverrun(
+            project_id=x.project_id,
+            line_code=x.line_code,
+            budget=money(x.budget_cents),
+            retained=money(x.retained_cents),
+            overrun=money(x.overrun_cents),
+            source=x.source,
+        )
+        for x in list_line_overruns(conn, scope)
+    ]
     return ExceptionReport(
-        scope=scope_info(scope), row_issues=items, overruns=overruns, shared_documents=shared
+        scope=scope_info(scope),
+        row_issues=items,
+        overruns=overruns,
+        shared_documents=shared,
+        line_overruns=lines,
     )
 
 

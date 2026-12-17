@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 
-from sqlalchemy import Connection, case, func, select
+from sqlalchemy import Connection, and_, case, func, select
 
 from aurum import db
 from aurum.finance import effective_rows, load_project_financials
@@ -64,6 +64,7 @@ def _traces(conn: Connection, conditions: tuple) -> list[RowTrace]:
             r.reference,
             r.decision.label("import_decision"),
             rows.c.decision.label("effective"),
+            rows.c.counted,
             r.amount_cents,
             r.currency,
             r.sheet_name,
@@ -110,7 +111,7 @@ def _row_trace(conn: Connection, row) -> RowTrace:
         decision=row.effective,
         amount_cents=row.amount_cents,
         currency=row.currency,
-        counted_in_totals=bool(row.is_active) and row.effective == Decision.ACCEPTED.value,
+        counted_in_totals=bool(row.is_active) and row.counted == 1,
         batch_id=row.batch_id,
         imported_at=row.started_at,
         file_id=row.file_id,
@@ -142,8 +143,10 @@ class FileReconciliation:
     rejected: int
     duplicate: int
     empty: int
-    accepted_cents: int  # accepted after human review (what the totals use)
+    accepted_cents: int  # counted amount after human review (what the totals use)
     reviewed: int  # rows decided by a human review
+    reviewed_accepted: int = 0  # pending at import, accepted by review
+    reviewed_rejected: int = 0  # pending at import, rejected by review
 
     @property
     def stores_rows(self) -> bool:
@@ -186,9 +189,13 @@ def reconcile_files(conn: Connection, batch_id: int | None = None) -> list[FileR
             count_of(Decision.REJECTED).label("rejected"),
             count_of(Decision.DUPLICATE).label("duplicate"),
             count_of(Decision.EMPTY).label("empty"),
-            func.sum(case((r.decision == Decision.ACCEPTED.value, r.amount_cents), else_=0)).label(
-                "accepted_cents"
-            ),
+            func.sum(case((r.counted == 1, r.amount_cents), else_=0)).label("accepted_cents"),
+            func.sum(
+                case((and_(r.reviewed == 1, r.decision == Decision.ACCEPTED.value), 1), else_=0)
+            ).label("reviewed_accepted"),
+            func.sum(
+                case((and_(r.reviewed == 1, r.decision == Decision.REJECTED.value), 1), else_=0)
+            ).label("reviewed_rejected"),
             func.sum(r.reviewed).label("reviewed"),
         )
         .select_from(db.source_file)
@@ -215,6 +222,8 @@ def reconcile_files(conn: Connection, batch_id: int | None = None) -> list[FileR
             empty=row.empty or 0,
             accepted_cents=row.accepted_cents or 0,
             reviewed=row.reviewed or 0,
+            reviewed_accepted=row.reviewed_accepted or 0,
+            reviewed_rejected=row.reviewed_rejected or 0,
         )
         for row in conn.execute(query)
     ]
@@ -223,19 +232,62 @@ def reconcile_files(conn: Connection, batch_id: int | None = None) -> list[FileR
 @dataclass(frozen=True)
 class TotalsCheck:
     project_id: str
-    report_cents: int  # retained expenses as computed by finance.py
-    file_cents: int  # accepted amount of the active file, from the reconciliation
+    report_cents: int  # retained expenses as computed by finance.py (SQL)
+    file_cents: int  # recomputed here in plain Python from the raw tables
+    foreign_currency_rows: int = 0  # accepted rows whose currency is not the project's
 
     @property
     def ok(self) -> bool:
-        return self.report_cents == self.file_cents
+        return self.report_cents == self.file_cents and self.foreign_currency_rows == 0
 
 
 def check_report_against_files(conn: Connection) -> list[TotalsCheck]:
-    """Cross-check two independent queries: the report figure and the file reconciliation."""
-    by_file = {item.file_id: item.accepted_cents for item in reconcile_files(conn)}
+    """Cross-check the report with an independent recomputation.
+
+    The report uses finance.py (one SQL query with a subquery for reviews). This check
+    reads the raw tables (expense rows, reviews, active versions) and recomputes each
+    project's retained expenses with a plain Python loop: latest review wins, accepted
+    rows in the project currency count. Shared code would hide a shared mistake, so none
+    of the finance.py queries is reused here.
+    """
+    active = {
+        row.file_id: (row.project_id, row.currency)
+        for row in conn.execute(
+            select(
+                db.project_version.c.file_id,
+                db.project_version.c.project_id,
+                db.project_version.c.currency,
+            ).join(db.project, db.project.c.active_file_id == db.project_version.c.file_id)
+        )
+    }
+    latest_review: dict[int, tuple[int, str]] = {}
+    for review in conn.execute(
+        select(db.row_review.c.id, db.row_review.c.expense_row_id, db.row_review.c.decision)
+    ):
+        known = latest_review.get(review.expense_row_id)
+        if known is None or review.id > known[0]:
+            latest_review[review.expense_row_id] = (review.id, review.decision)
+    totals = {project_id: 0 for project_id, _ in active.values()}
+    foreign = {project_id: 0 for project_id, _ in active.values()}
+    r = db.expense_row.c
+    for row in conn.execute(select(r.id, r.file_id, r.decision, r.amount_cents, r.currency)):
+        if row.file_id not in active:
+            continue
+        project_id, currency = active[row.file_id]
+        decision = latest_review.get(row.id, (0, row.decision))[1]
+        if decision != Decision.ACCEPTED.value:
+            continue
+        if row.currency == currency:
+            totals[project_id] += row.amount_cents
+        else:
+            foreign[project_id] += 1
     return [
-        TotalsCheck(p.project_id, p.retained_cents, by_file.get(p.active_file_id, 0))
+        TotalsCheck(
+            p.project_id,
+            p.retained_cents,
+            totals.get(p.project_id, 0),
+            foreign.get(p.project_id, 0),
+        )
         for p in load_project_financials(conn)
     ]
 

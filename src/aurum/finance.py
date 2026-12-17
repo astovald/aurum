@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 
-from sqlalchemy import Connection, case, func, select
+from sqlalchemy import Connection, and_, case, func, select
 
 from aurum import db
 from aurum.money import utilization_percent
@@ -101,8 +101,12 @@ def summarize_portfolio(projects: list[ProjectFinancials]) -> list[PortfolioTota
 def effective_rows():
     """Every expense row with its effective decision (subquery).
 
-    Columns: id, file_id, amount_cents, category, expense_date, import_decision,
-    decision (effective), reviewed (1 when a human review decided).
+    Columns: id, file_id, amount_cents, category, expense_date, currency,
+    project_currency, import_decision, decision (effective), reviewed (1 when a human
+    review decided), counted (1 when the row enters the totals).
+
+    A row is counted only if its effective decision is accepted AND its currency is the
+    project currency: even a mistaken review can never add another currency to a total.
     """
     review = db.row_review.c
     latest = (
@@ -115,7 +119,8 @@ def effective_rows():
         .join(latest, latest.c.review_id == review.id)
         .subquery()
     )
-    r = db.expense_row.c
+    r, v = db.expense_row.c, db.project_version.c
+    effective = func.coalesce(reviewed.c.decision, r.decision)
     return (
         select(
             r.id,
@@ -123,11 +128,19 @@ def effective_rows():
             r.amount_cents,
             r.category,
             r.expense_date,
+            r.currency,
+            v.currency.label("project_currency"),
             r.decision.label("import_decision"),
-            func.coalesce(reviewed.c.decision, r.decision).label("decision"),
+            effective.label("decision"),
             case((reviewed.c.decision.is_not(None), 1), else_=0).label("reviewed"),
+            case(
+                (and_(effective == Decision.ACCEPTED.value, r.currency == v.currency), 1),
+                else_=0,
+            ).label("counted"),
         )
+        .select_from(db.expense_row)
         .outerjoin(reviewed, reviewed.c.expense_row_id == r.id)
+        .outerjoin(db.project_version, v.file_id == r.file_id)
         .subquery()
     )
 
@@ -166,7 +179,7 @@ def load_project_financials(conn: Connection, scope: Scope = ALL) -> list[Projec
     rows = effective_rows()
     retained = (
         select(rows.c.file_id, func.sum(rows.c.amount_cents).label("retained_cents"))
-        .where(rows.c.decision == Decision.ACCEPTED.value, *period_conditions(rows, scope))
+        .where(rows.c.counted == 1, *period_conditions(rows, scope))
         .group_by(rows.c.file_id)
         .subquery()
     )
@@ -218,13 +231,16 @@ def count_excluded_rows(conn: Connection, scope: Scope = ALL) -> dict[str, int]:
         .join(db.project, db.project.c.active_file_id == rows.c.file_id)
         .join(db.project_version, db.project_version.c.file_id == rows.c.file_id)
         .where(
-            rows.c.decision != Decision.ACCEPTED.value,
+            rows.c.counted == 0,
             *period_conditions(rows, scope),
             *project_conditions(scope),
         )
         .group_by(rows.c.decision)
     )
     return {decision: count for decision, count in conn.execute(query)}
+
+
+UNALLOCATED = "(unallocated)"
 
 
 @dataclass(frozen=True)
@@ -262,23 +278,33 @@ def load_budget_line_usage(
     for category, amount in conn.execute(
         select(rows.c.category, rows.c.amount_cents).where(
             rows.c.file_id == active,
-            rows.c.decision == Decision.ACCEPTED.value,
+            rows.c.counted == 1,
             *period_conditions(rows, scope),
         )
     ):
         spent[comparison_key(category or "")] += amount
-    lines = conn.execute(
-        select(db.budget_line)
-        .where(db.budget_line.c.file_id == active)
-        .order_by(db.budget_line.c.row_number)
+    lines = list(
+        conn.execute(
+            select(db.budget_line)
+            .where(db.budget_line.c.file_id == active)
+            .order_by(db.budget_line.c.row_number)
+        )
     )
-    return [
+    usage = [
         BudgetLineUsage(
             line_code=line.line_code,
             label=line.label,
             budget_cents=line.amount_cents,
-            retained_cents=spent.get(comparison_key(line.line_code), 0),
+            retained_cents=spent.pop(comparison_key(line.line_code), 0),
             budget_cell=f"{line.sheet_name}!row {line.row_number}",
         )
         for line in lines
     ]
+    unallocated = sum(spent.values())
+    if lines and unallocated:
+        # Accepted after review although not on an approved line: shown, never hidden,
+        # so that the lines always add up to the project's retained expenses.
+        usage.append(
+            BudgetLineUsage(UNALLOCATED, "Not on an approved budget line", 0, unallocated, "-")
+        )
+    return usage

@@ -203,16 +203,19 @@ def parse_budget_lines(parsed: ParsedWorkbook, project: dict) -> list[dict] | No
     otherwise nobody can tell which figure is right: the whole file is rejected."""
     if parsed.budget_lines is None:
         return None
-    lines, seen = [], set()
+    lines, seen, stated_totals = [], set(), []
     for row in parsed.budget_lines:
         code = as_text(row.value("line_code"))
         where = f"{row.sheet}!row {row.row_number}"
+        if comparison_key(code) in BUDGET_TOTAL_LABELS:
+            stated_totals.append((where, row.value("amount")))  # checked below, not a line
+            continue
         if not code:
             raise WorkbookError("INVALID_BUDGET_LINE", f"{where}: budget line without code")
         if comparison_key(code) in seen:
             raise WorkbookError("INVALID_BUDGET_LINE", f"{where}: line code {code!r} repeated")
         seen.add(comparison_key(code))
-        amount = _parse_budget(row.value("amount"))
+        amount = _parse_line_amount(row.value("amount"), where)
         lines.append(
             {
                 "line_code": code,
@@ -223,6 +226,13 @@ def parse_budget_lines(parsed: ParsedWorkbook, project: dict) -> list[dict] | No
             }
         )
     total = sum(line["amount_cents"] for line in lines)
+    for where, value in stated_totals:
+        if _parse_line_amount(value, where) != total:
+            raise WorkbookError(
+                "BUDGET_LINES_MISMATCH",
+                f"{where}: the totals row says {as_text(value)} but the lines add up to "
+                f"{format_money(total, project['currency'])}",
+            )
     if total != project["approved_budget_cents"]:
         currency = project["currency"]
         raise WorkbookError(
@@ -231,6 +241,33 @@ def parse_budget_lines(parsed: ParsedWorkbook, project: dict) -> list[dict] | No
             f"is {format_money(project['approved_budget_cents'], currency)}",
         )
     return lines
+
+
+BUDGET_TOTAL_LABELS = frozenset(
+    {
+        "total",
+        "subtotal",
+        "sub-total",
+        "sous-total",
+        "grand total",
+        "total general",
+        "total général",
+        "totaux",
+    }
+)
+
+
+def _parse_line_amount(value: object, where: str) -> int:
+    try:
+        cents = parse_amount_cents(value)
+    except AmountError as exc:
+        hint = " (empty: a formula never calculated?)" if value is None else ""
+        raise WorkbookError(
+            "INVALID_BUDGET_LINE", f"{where}: budget line amount: {exc}{hint}"
+        ) from exc
+    if cents < 0:
+        raise WorkbookError("INVALID_BUDGET_LINE", f"{where}: negative budget line amount")
+    return cents
 
 
 def _parse_project_currency(value: object) -> str:
@@ -338,7 +375,12 @@ def _active_version(conn: Connection, project_id: str):
 
 def _import_first_version(conn: Connection, batch_id: int, item: LoadedFile) -> FileResult:
     result = _record_file(
-        conn, batch_id, item, Outcome.IMPORTED, "FIRST_VERSION", "first version of this project"
+        conn,
+        batch_id,
+        item,
+        Outcome.IMPORTED,
+        "FIRST_VERSION",
+        "first version of this project" + _ignored_sheets_note(item),
     )
     _store_version(conn, result.file_id, item)
     conn.execute(
@@ -356,6 +398,7 @@ def _replace_active_version(
     replacement: ReplacementRequest,
 ) -> FileResult:
     message = f"replaces file #{previous_file_id}: {replacement.reason.strip()}"
+    message += _ignored_sheets_note(item)
     restored = _earlier_file_with_same_content(conn, item)
     if restored is not None:
         message += f" (same content as earlier file #{restored}: rollback)"
@@ -493,6 +536,14 @@ def _record_file(
         )
     ).inserted_primary_key[0]
     return FileResult(file_id, item.path.name, item.project_id, outcome, code, message)
+
+
+def _ignored_sheets_note(item: LoadedFile) -> str:
+    """Say which sheets were not read, so a misnamed Budget sheet cannot go unnoticed."""
+    ignored = [] if item.parsed is None else item.parsed.ignored_sheets
+    if not ignored:
+        return ""
+    return f"; sheets not read: {', '.join(ignored)}"
 
 
 def _header_row(item: LoadedFile) -> int | None:

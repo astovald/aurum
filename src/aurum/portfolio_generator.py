@@ -248,13 +248,17 @@ class ExpectedProject:
     decisions: dict[str, int]
     issues: list[tuple[int, str]]  # (excel row number, rule code)
     header_row: int
+    line_retained: dict[str, int] = field(default_factory=dict)  # line code -> cents
+    line_budget: dict[str, int] = field(default_factory=dict)  # line code -> cents
 
 
 @dataclass
 class Manifest:
     seed: int
     projects: list[ExpectedProject] = field(default_factory=list)
-    shared_documents: int = 0
+    # (supplier, document, amount in cents) counted on two rows or more, computed from the
+    # accepted rows written, not from the anomaly labels
+    shared_documents: list[tuple[str, str, int]] = field(default_factory=list)
     updates: dict[str, str] = field(default_factory=dict)  # file name -> expected outcome
 
     def to_json(self) -> str:
@@ -298,7 +302,7 @@ def generate_portfolio(
         file_name = f"{plan.project_id}.xlsx"
         write_plan(out_dir / file_name, plan, overwrite=overwrite)
         manifest.projects.append(_expected(plan, file_name))
-    manifest.shared_documents = sum("shared_document" in p.anomalies for p in plans)
+    manifest.shared_documents = _shared_documents(plans)
     if with_updates and plans:
         manifest.updates = _write_updates(
             out_dir.parent / f"{out_dir.name}_updates", plans[0], overwrite
@@ -330,21 +334,33 @@ def _plan_project(rng: random.Random, index: int) -> ProjectPlan:
 
 
 def _valid_rows(rng: random.Random, plan: ProjectPlan, count: int) -> list[Row]:
-    target = plan.budget_cents * rng.randint(40, 85) // 100
-    weights = [rng.uniform(0.5, 1.5) for _ in range(count)]
-    total_weight = sum(weights)
+    """Valid expenses consuming each budget line in proportion to its amount.
+
+    Every line gets the same utilization ratio (40-85%), so no line is over its budget
+    unless an anomaly deliberately makes it so.
+    """
+    ratio = rng.randint(40, 85)
+    count = max(count, len(plan.lines))
+    lines = [plan.lines[n % len(plan.lines)] for n in range(count)]  # every line used
     days = (plan.end - plan.start).days
     rows = []
-    for n, weight in enumerate(weights, start=1):
-        supplier = rng.choice(SUPPLIERS)
-        rows.append(
+    for code, _label, line_cents in plan.lines:
+        positions = [n for n, line in enumerate(lines) if line[0] == code]
+        weights = [rng.uniform(0.5, 1.5) for _ in positions]
+        target = line_cents * ratio // 100
+        for position, weight in zip(positions, weights, strict=True):
+            amount = max(100, int(target * weight / sum(weights)))
+            rows.append((position, code, amount))
+    result = []
+    for n, (_position, code, amount) in enumerate(sorted(rows), start=1):
+        result.append(
             Row(
                 {
                     "reference": f"EXP-{plan.project_id}-{n:03d}",
                     "date": plan.start + timedelta(days=rng.randrange(days)),
-                    "supplier": supplier,
-                    "category": rng.choice(plan.lines)[0],
-                    "amount": _decimal(max(100, int(target * weight / total_weight))),
+                    "supplier": rng.choice(SUPPLIERS),
+                    "category": code,
+                    "amount": _decimal(amount),
                     "currency": "EUR",
                     "document_ref": f"INV-{plan.project_id}-{n:03d}",
                     "comment": None,
@@ -352,7 +368,7 @@ def _valid_rows(rng: random.Random, plan: ProjectPlan, count: int) -> list[Row]:
                 "accepted",
             )
         )
-    return rows
+    return result
 
 
 def _decimal(cents: int) -> Decimal:
@@ -367,10 +383,8 @@ def _inject_anomalies(rng: random.Random, plan: ProjectPlan, index: int, plans) 
         ANOMALY_KINDS[(index + 6) % len(ANOMALY_KINDS)],
     ]
     for kind in kinds:
-        if kind == "shared_document" and index == 0:
-            kind = "missing_document"  # needs a previous project
         plan.anomalies.append(kind)
-        INJECTORS[kind](rng, plan, plans[index - 1] if index else None)
+        INJECTORS[kind](rng, plan, plans[index - 1])  # index 0 uses the last project
 
 
 def _new_row(plan: ProjectPlan, suffix: str, **changes) -> Row:
@@ -506,6 +520,16 @@ def _cents(amount: object) -> int:
     return int(Decimal(str(amount)) * 100)
 
 
+def _shared_documents(plans: list[ProjectPlan]) -> list[tuple[str, str, int]]:
+    seen = Counter(
+        (row.values["supplier"], row.values["document_ref"], _cents(row.values["amount"]))
+        for plan in plans
+        for row in plan.rows
+        if row.expected == "accepted"
+    )
+    return sorted(key for key, n in seen.items() if n > 1)
+
+
 def _expected(plan: ProjectPlan, file_name: str) -> ExpectedProject:
     header_row = len(plan.layout.title_rows) + 1
     issues = []
@@ -523,6 +547,15 @@ def _expected(plan: ProjectPlan, file_name: str) -> ExpectedProject:
         decisions=dict(Counter(row.expected for row in plan.rows)),
         issues=issues,
         header_row=header_row,
+        line_retained={
+            code: sum(
+                _cents(r.values["amount"])
+                for r in plan.rows
+                if r.expected == "accepted" and r.values.get("category") == code
+            )
+            for code, _label, _cents_ in plan.lines
+        },
+        line_budget={code: cents for code, _label, cents in plan.lines},
     )
 
 
